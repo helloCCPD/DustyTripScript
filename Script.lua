@@ -1,6 +1,7 @@
 --[[
-	MM2 Sentinel — VapeV4 UI
+	MM2 Sentinel — Rayfield UI (by Sirius)
 	Combined feature set from the current MM2 script scene + fixed fling engine.
+	UI converted from the VapeV4-style layer to Rayfield; feature logic untouched.
 
 	Fling v3 notes (why the old one was buggy):
 	  1. It wrote hRoot.CFrame every frame while the Humanoid was still
@@ -13,11 +14,11 @@
 	     Fixed: drift folded into the pin CFrame, applied before touch.
 	  4. Watchdog left IsFlinging latched on error. Fixed: session token + restore.
 
-	Menu key: RCTRL (rebindable in Settings, live label in the header). Input is
+	Menu key: RCTRL (rebindable in Settings, live label shown in Settings). Input is
 	handled through InputBegan plus a poll fallback behind one latch, so the key
-	works even when the game marks it as processed. Notifications live on their
-	own ScreenGui so they still fire while the menu is hidden, and a small "S"
-	bubble on that overlay always gets you back in if the menu is hidden.
+	works even when the game marks it as processed. A small "S" bubble on its own
+	overlay always gets you back in if the menu is hidden. Rayfield's own hotkey is
+	parked on Backquote so the two never fight over the same press.
 ]]
 
 if getgenv().MM2SentinelLoaded then
@@ -43,39 +44,31 @@ local function notify(title, text)
 end
 
 ---------------------------------------------------------------------
--- UI LIBRARY (VapeV4 shape)
+-- UI LAYER (Rayfield)
 ---------------------------------------------------------------------
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
 local UI = (function()
-	local TweenService = game:GetService("TweenService")
-	local UIS = UserInputService
-	local RunService = game:GetService("RunService")
-
 	local api = {}
-	api.Objects = {}
-	api.Registry = {}
-	api.Notifications = true
-	api.Tooltips = true
-	api.Accent = Color3.fromRGB(5, 134, 105)
-	api.Windows = {}
-	api.Profiles = {}
 
-	-- menu key state (declared up here so SetGuiKey and the poll share one upvalue)
+	api.Notifications = true
+	api.ToggleNotifications = true
+	api.Tooltips = true
+	api.SuppressNotify = false
+	api.Accent = Color3.fromRGB(5, 134, 105)
+	api.Registry = {}
+	api.Pages = {}
+
 	local KEY_LABELS = {
 		RightControl = "RCTRL", LeftControl = "LCTRL", RightShift = "RSHIFT",
 		LeftShift = "LSHIFT", Insert = "INSERT", Home = "HOME", Delete = "DEL",
 	}
-	local keyHeld, guiVisible = false, true
+	local keyHeld = false
 	local keyConns = {}
-	local hintLabel
 
 	api.GuiKey = Enum.KeyCode.RightControl
 	api.KeyLabel = function()
 		return KEY_LABELS[api.GuiKey.Name] or api.GuiKey.Name
-	end
-	api.SetGuiKey = function(code)
-		api.GuiKey = code or Enum.KeyCode.RightControl
-		keyHeld = UIS:IsKeyDown(api.GuiKey)
-		if api.RefreshKeyHint then api.RefreshKeyHint() end
 	end
 
 	local function make(class, props, parent)
@@ -87,141 +80,33 @@ local UI = (function()
 		return obj
 	end
 
-	local function round(obj, n)
-		make("UICorner", { CornerRadius = UDim.new(0, n or 4) }, obj)
+	local function makeGui(name, order)
+		local g = make("ScreenGui", {
+			Name = name,
+			ResetOnSpawn = false,
+			IgnoreGuiInset = true,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+			DisplayOrder = order,
+		})
+		pcall(function()
+			if syn and syn.protect_gui then syn.protect_gui(g) end
+		end)
+		g.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+		return g
 	end
 
-	local function stroke(obj, col, th)
-		make("UIStroke", {
-			Color = col or Color3.fromRGB(38, 37, 38),
-			Thickness = th or 1,
-			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-		}, obj)
-	end
-
-	local function draggable(frame, handle)
-		local dragging, startPos, startFrame
-		handle.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = true
-				startPos = input.Position
-				startFrame = frame.Position
+	local function getGui()
+		local parent = (gethui and gethui()) or game:GetService("CoreGui")
+		for _, obj in ipairs(parent:GetChildren()) do
+			if obj.Name == "Rayfield" and obj:IsA("ScreenGui") then
+				return obj
 			end
-		end)
-		UIS.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				local delta = input.Position - startPos
-				frame.Position = UDim2.new(
-					startFrame.X.Scale,
-					startFrame.X.Offset + delta.X,
-					startFrame.Y.Scale,
-					startFrame.Y.Offset + delta.Y
-				)
-			end
-		end)
-		UIS.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = false
-			end
-		end)
-	end
-
-	local MainGui = make("ScreenGui", {
-		Name = "MM2Sentinel",
-		ResetOnSpawn = false,
-		IgnoreGuiInset = true,
-		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		DisplayOrder = 999,
-	})
-	pcall(function()
-		if syn and syn.protect_gui then
-			syn.protect_gui(MainGui)
 		end
-	end)
-	MainGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
-	api.MainGui = MainGui
-
-	local NotifGui = make("ScreenGui", {
-		Name = "MM2SentinelOverlay",
-		ResetOnSpawn = false,
-		IgnoreGuiInset = true,
-		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		DisplayOrder = 1000,
-	})
-	pcall(function()
-		if syn and syn.protect_gui then
-			syn.protect_gui(NotifGui)
-		end
-	end)
-	NotifGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
-	api.NotifGui = NotifGui
-
-	local NotifHolder = make("Frame", {
-		Name = "Notifications",
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -12, 0, 12),
-		Size = UDim2.fromOffset(260, 400),
-		BackgroundTransparency = 1,
-		Parent = NotifGui,
-	})
-	make("UIListLayout", {
-		Padding = UDim.new(0, 6),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-		HorizontalAlignment = Enum.HorizontalAlignment.Right,
-	}, NotifHolder)
-
-	api.CreateNotification = function(title, text, duration)
-		if not api.Notifications then return end
-		local card = make("Frame", {
-			Size = UDim2.new(1, 0, 0, 54),
-			BackgroundColor3 = Color3.fromRGB(26, 25, 26),
-			BackgroundTransparency = 0.06,
-			Parent = NotifHolder,
-		})
-		round(card, 4)
-		stroke(card)
-		make("Frame", {
-			Size = UDim2.new(0, 2, 1, 0),
-			BackgroundColor3 = api.Accent,
-			BorderSizePixel = 0,
-			Parent = card,
-		})
-		make("TextLabel", {
-			Size = UDim2.new(1, -16, 0, 18),
-			Position = UDim2.fromOffset(10, 8),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.GothamBold,
-			TextSize = 13,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(235, 235, 235),
-			Text = title,
-			Parent = card,
-		})
-		make("TextLabel", {
-			Size = UDim2.new(1, -16, 0, 22),
-			Position = UDim2.fromOffset(10, 26),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 11,
-			TextWrapped = true,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(160, 160, 160),
-			Text = text,
-			Parent = card,
-		})
-		card.BackgroundTransparency = 1
-		TweenService:Create(card, TweenInfo.new(0.15), { BackgroundTransparency = 0.06 }):Play()
-		task.delay(duration or 3.5, function()
-			if card and card.Parent then
-				local fade = TweenService:Create(card, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
-				fade:Play()
-				fade.Completed:Wait()
-				card:Destroy()
-			end
-		end)
 	end
+	api.GetGui = getGui
 
-	-- tooltip
+	-- tooltip overlay -------------------------------------------------
+	local TooltipGui = makeGui("MM2SentinelTooltip", 1001)
 	local Tooltip = make("TextLabel", {
 		Size = UDim2.fromOffset(220, 34),
 		BackgroundColor3 = Color3.fromRGB(20, 20, 20),
@@ -232,1081 +117,297 @@ local UI = (function()
 		TextColor3 = Color3.fromRGB(190, 190, 190),
 		Visible = false,
 		ZIndex = 40,
-		Parent = NotifGui,
+		Parent = TooltipGui,
 	})
-	round(Tooltip, 4)
-	stroke(Tooltip)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, Tooltip)
+	make("UIStroke", {
+		Color = Color3.fromRGB(38, 37, 38),
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, Tooltip)
 
-	local function attachTooltip(object, text)
-		if not text or text == "" then return end
-		object.MouseEnter:Connect(function()
-			if not api.Tooltips then return end
-			local abs = object.AbsolutePosition
-			Tooltip.Position = UDim2.fromOffset(abs.X, abs.Y + object.AbsoluteSize.Y + 4)
-			Tooltip.Text = text
-			Tooltip.Visible = true
-		end)
-		object.MouseLeave:Connect(function()
-			Tooltip.Visible = false
-		end)
-	end
-
-	-- main window
-	local MainWindow = make("Frame", {
-		Name = "MainWindow",
+	-- restore bubble --------------------------------------------------
+	local RestoreGui = makeGui("MM2SentinelOverlay", 1000)
+	local Restore = make("TextButton", {
+		Name = "Restore",
+		Size = UDim2.fromOffset(22, 22),
 		Position = UDim2.fromOffset(8, 8),
-		Size = UDim2.fromOffset(132, 40),
-		BackgroundColor3 = Color3.fromRGB(26, 25, 26),
-		BackgroundTransparency = 0.04,
-		Parent = MainGui,
-	})
-	round(MainWindow, 4)
-	stroke(MainWindow)
-	local MainLayout = make("UIListLayout", {
-		Padding = UDim.new(0, 2),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-	}, MainWindow)
-
-	local Header = make("Frame", {
-		Size = UDim2.new(1, 0, 0, 38),
-		BackgroundTransparency = 1,
-		LayoutOrder = 0,
-		Parent = MainWindow,
-	})
-	draggable(MainWindow, Header)
-	make("TextLabel", {
-		Size = UDim2.new(1, -20, 0, 16),
-		Position = UDim2.fromOffset(10, 6),
-		BackgroundTransparency = 1,
+		BackgroundColor3 = api.Accent,
+		BackgroundTransparency = 0.1,
+		AutoButtonColor = false,
 		Font = Enum.Font.GothamBold,
-		TextSize = 14,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = api.Accent,
-		Text = "MM2 SENTINEL",
-		Parent = Header,
+		TextSize = 12,
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		Text = "S",
+		Visible = false,
+		Parent = RestoreGui,
 	})
-	hintLabel = make("TextLabel", {
-		Size = UDim2.new(1, -20, 0, 12),
-		Position = UDim2.fromOffset(10, 21),
-		BackgroundTransparency = 1,
-		Font = Enum.Font.Gotham,
-		TextSize = 10,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = Color3.fromRGB(110, 110, 110),
-		Text = "",
-		Parent = Header,
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, Restore)
+	make("UIStroke", {
+		Color = api.Accent,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, Restore)
+
+	api.RestoreGui = RestoreGui
+	api.TooltipGui = TooltipGui
+
+	-- theme -----------------------------------------------------------
+	local function buildTheme(accent)
+		local theme = table.clone(Rayfield.Theme.Default)
+		local dark = accent:Lerp(Color3.new(0, 0, 0), 0.35)
+		local light = accent:Lerp(Color3.new(1, 1, 1), 0.3)
+		theme.TabBackgroundSelected = accent
+		theme.SelectedTabTextColor = Color3.new(0, 0, 0)
+		theme.SliderBackground = dark
+		theme.SliderProgress = accent
+		theme.SliderStroke = light
+		theme.ToggleEnabled = dark
+		theme.ToggleEnabledStroke = accent
+		theme.ToggleEnabledOuterStroke = dark
+		return theme
+	end
+
+	-- window ----------------------------------------------------------
+	local Window = Rayfield:CreateWindow({
+		Name = "MM2 Sentinel",
+		LoadingTitle = "MM2 Sentinel",
+		LoadingSubtitle = "loading features",
+		Theme = buildTheme(api.Accent),
+		ToggleUIKeybind = "Backquote",
+		ConfigurationSaving = {
+			Enabled = false,
+			FolderName = "MM2Sentinel",
+			FileName = "MM2Sentinel",
+		},
+		KeySystem = false,
 	})
-	api.RefreshKeyHint = function()
-		hintLabel.Text = api.KeyLabel() .. " toggles"
-	end
-	api.RefreshKeyHint()
-	make("Frame", {
-		Size = UDim2.new(1, -16, 0, 1),
-		Position = UDim2.fromOffset(8, 0),
-		BackgroundColor3 = Color3.fromRGB(38, 37, 38),
-		BorderSizePixel = 0,
-		Parent = Header,
-	}).Position = UDim2.new(0, 8, 1, -1)
+	api.Window = Window
 
-	local order = 0
-	api.CreateButton = function(argstable)
-		order = order + 1
-		local row = make("TextButton", {
-			Size = UDim2.new(1, -8, 0, 26),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			AutoButtonColor = false,
-			Text = "",
-			LayoutOrder = order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		local label = make("TextLabel", {
-			Size = UDim2.new(1, -20, 1, 0),
-			Position = UDim2.fromOffset(10, 0),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(199, 199, 199),
-			Text = argstable.Name,
-			Parent = row,
-		})
-		local buttonapi = { Enabled = false }
-		buttonapi.ToggleButton = function(bool, silent)
-			buttonapi.Enabled = bool
-			label.TextColor3 = bool and api.Accent or Color3.fromRGB(199, 199, 199)
-			row.BackgroundTransparency = bool and 0.55 or 0.3
-			if not silent and argstable.Function then
-				task.spawn(argstable.Function, bool)
-			end
-		end
-		row.MouseButton1Click:Connect(function()
-			buttonapi.ToggleButton(not buttonapi.Enabled)
+	api.CreateNotification = function(title, text, duration)
+		if not api.Notifications then return end
+		pcall(function()
+			Rayfield:Notify({ Title = title, Content = text, Duration = duration or 3.5 })
 		end)
-		attachTooltip(row, argstable.HoverText)
-		api.Objects[argstable.Name] = buttonapi
-		return buttonapi
 	end
 
-	-- color slider
-	api.CreateColorSlider = function(name, callback)
-		local row = make("Frame", {
-			Size = UDim2.new(1, -8, 0, 46),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			LayoutOrder = 1000 + order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 14),
-			Position = UDim2.fromOffset(10, 5),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(199, 199, 199),
-			Text = name,
-			Parent = row,
-		})
-		local swatch = make("Frame", {
-			Size = UDim2.new(1, -20, 0, 8),
-			Position = UDim2.fromOffset(10, 24),
-			BackgroundColor3 = api.Accent,
-			BorderSizePixel = 0,
-			Parent = row,
-		})
-		round(swatch, 4)
-		make("UIGradient", {
-			Color = ColorSequence.new({
-				ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
-				ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 255, 0)),
-				ColorSequenceKeypoint.new(0.33, Color3.fromRGB(0, 255, 0)),
-				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 255, 255)),
-				ColorSequenceKeypoint.new(0.66, Color3.fromRGB(0, 0, 255)),
-				ColorSequenceKeypoint.new(0.83, Color3.fromRGB(255, 0, 255)),
-				ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 0)),
-			}),
-		}, swatch)
-		local dragging = false
-		local function apply(x)
-			local rel = math.clamp((x - swatch.AbsolutePosition.X) / swatch.AbsoluteSize.X, 0, 1)
-			local color = Color3.fromHSV(rel, 0.9, 1)
-			api.Accent = color
-			swatch.BackgroundColor3 = color
-			api.UpdateTheme()
-			if callback then callback(color) end
-		end
-		swatch.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
-				dragging = true
-				apply(input.Position.X)
-			end
-		end)
-		UIS.InputChanged:Connect(function(input)
-			if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-				apply(input.Position.X)
-			end
-		end)
-		UIS.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
-				dragging = false
-			end
-		end)
-		return { SetValue = function() end }
+	-- tab helpers -----------------------------------------------------
+	api.CreateTab = function(name, icon)
+		local ok, tab = pcall(function() return Window:CreateTab(name, icon) end)
+		if not ok then tab = Window:CreateTab(name) end
+		local gui = getGui()
+		local page = gui and gui.Main.Elements:FindFirstChild(name)
+		api.Pages[name] = page
+		return tab, page
 	end
 
-	-- settings dividers
-	api.CreateDivider = function(text)
-		local row = make("Frame", {
-			Size = UDim2.new(1, -8, 0, 22),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundTransparency = 1,
-			LayoutOrder = 900 + order,
-			Parent = MainWindow,
-		})
-		make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 12),
-			Position = UDim2.fromOffset(10, 6),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.GothamBold,
-			TextSize = 10,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(95, 94, 95),
-			Text = string.upper(text),
-			Parent = row,
-		})
+	local function findElement(page, name)
+		if not page then return nil end
+		for _, d in ipairs(page:GetDescendants()) do
+			if d:IsA("Frame") and d.Name == name and d:FindFirstChild("Title") then
+				return d
+			end
+		end
 	end
 
-	api.CreateToggle = function(argstable)
-		local row = make("TextButton", {
-			Size = UDim2.new(1, -8, 0, 26),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			AutoButtonColor = false,
-			Text = "",
-			LayoutOrder = 800 + order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		make("TextLabel", {
-			Size = UDim2.new(1, -50, 1, 0),
-			Position = UDim2.fromOffset(10, 0),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(199, 199, 199),
-			Text = argstable.Name,
-			Parent = row,
-		})
-		local track = make("Frame", {
-			Size = UDim2.fromOffset(28, 14),
-			Position = UDim2.new(1, -36, 0.5, -7),
-			BackgroundColor3 = Color3.fromRGB(54, 54, 54),
-			Parent = row,
-		})
-		round(track, 8)
-		local knob = make("Frame", {
-			Size = UDim2.fromOffset(10, 10),
-			Position = UDim2.fromOffset(2, 2),
-			BackgroundColor3 = Color3.fromRGB(200, 200, 200),
-			Parent = track,
-		})
-		round(knob, 8)
-		local toggleapi = { Enabled = false }
-		toggleapi.ToggleButton = function(bool, first)
-			toggleapi.Enabled = bool
-			local info = TweenInfo.new(first and 0 or 0.12)
-			TweenService:Create(knob, info, { Position = UDim2.fromOffset(bool and 16 or 2, 2) }):Play()
-			TweenService:Create(track, info, { BackgroundColor3 = bool and api.Accent or Color3.fromRGB(54, 54, 54) }):Play()
-			if argstable.Function then
-				task.spawn(argstable.Function, bool)
+	local function attachTooltip(page, name, text)
+		if not text or text == "" then return end
+		task.spawn(function()
+			local frame
+			for _ = 1, 40 do
+				frame = findElement(page, name)
+				if frame then break end
+				task.wait(0.1)
 			end
-		end
-		row.MouseButton1Click:Connect(function()
-			toggleapi.ToggleButton(not toggleapi.Enabled, false)
-		end)
-		attachTooltip(row, argstable.HoverText)
-		api.Registry[argstable.Name] = {
-			Type = "Toggle",
-			Set = function(v) toggleapi.ToggleButton(v, true) end,
-			Get = function() return toggleapi.Enabled end,
-		}
-		if argstable.Default ~= nil then
-			toggleapi.ToggleButton(argstable.Default, true)
-		end
-		return toggleapi
-	end
-
-	api.CreateSlider = function(argstable)
-		local row = make("Frame", {
-			Size = UDim2.new(1, -8, 0, 38),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			LayoutOrder = 700 + order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 14),
-			Position = UDim2.fromOffset(10, 5),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(199, 199, 199),
-			Text = argstable.Name,
-			Parent = row,
-		})
-		local valueLabel = make("TextLabel", {
-			Size = UDim2.new(0, 60, 0, 14),
-			Position = UDim2.new(1, -70, 0, 5),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Right,
-			TextColor3 = api.Accent,
-			Text = "",
-			Parent = row,
-		})
-		local bar = make("Frame", {
-			Size = UDim2.new(1, -20, 0, 5),
-			Position = UDim2.fromOffset(10, 24),
-			BackgroundColor3 = Color3.fromRGB(54, 54, 54),
-			Parent = row,
-		})
-		round(bar, 4)
-		local fill = make("Frame", {
-			Size = UDim2.new(0, 0, 1, 0),
-			BackgroundColor3 = api.Accent,
-			BorderSizePixel = 0,
-			Parent = bar,
-		})
-		round(fill, 4)
-		local value = argstable.Default or argstable.Min
-		local decimals = argstable.Decimals or 0
-		local sliderapi = {}
-		local function setValue(val, silent)
-			val = math.clamp(val, argstable.Min, argstable.Max)
-			if decimals == 0 then val = math.floor(val + 0.5) end
-			value = val
-			local alpha = (val - argstable.Min) / (argstable.Max - argstable.Min)
-			fill.Size = UDim2.new(alpha, 0, 1, 0)
-			valueLabel.Text = tostring(val) .. (argstable.Suffix or "")
-			if not silent and argstable.Function then argstable.Function(val) end
-		end
-		sliderapi.SetValue = setValue
-		sliderapi.GetValue = function() return value end
-		local dragging = false
-		bar.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
-				dragging = true
-				local rel = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
-				setValue(argstable.Min + (argstable.Max - argstable.Min) * rel)
-			end
-		end)
-		UIS.InputChanged:Connect(function(input)
-			if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-				local rel = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
-				setValue(argstable.Min + (argstable.Max - argstable.Min) * rel)
-			end
-		end)
-		UIS.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
-		end)
-		attachTooltip(row, argstable.HoverText)
-		api.Registry[argstable.Name] = {
-			Type = "Slider",
-			Set = function(v) setValue(v, true) end,
-			Get = function() return value end,
-		}
-		setValue(value, true)
-		if argstable.Function then task.spawn(argstable.Function, value) end
-		return sliderapi
-	end
-
-	api.CreateDropdown = function(argstable)
-		local row = make("TextButton", {
-			Size = UDim2.new(1, -8, 0, 26),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			AutoButtonColor = false,
-			Text = "",
-			LayoutOrder = 600 + order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 14),
-			Position = UDim2.fromOffset(10, 6),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 11,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(120, 120, 120),
-			Text = argstable.Name,
-			Parent = row,
-		})
-		local current = argstable.Default or (argstable.Options and argstable.Options[1]) or ""
-		local currentLabel = make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 14),
-			Position = UDim2.fromOffset(10, 20),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.GothamBold,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = api.Accent,
-			Text = tostring(current),
-			Parent = row,
-		})
-		row.Size = UDim2.new(1, -8, 0, 36)
-		local list = make("Frame", {
-			Size = UDim2.new(1, 0, 0, 0),
-			Position = UDim2.fromOffset(0, 38),
-			BackgroundColor3 = Color3.fromRGB(24, 23, 24),
-			Visible = false,
-			Parent = row,
-		})
-		make("UIListLayout", { Padding = UDim.new(0, 1) }, list)
-		local dropdownapi = {}
-		local function rebuild(options)
-			for _, c in ipairs(list:GetChildren()) do
-				if c:IsA("TextButton") then c:Destroy() end
-			end
-			for i, opt in ipairs(options) do
-				local optBtn = make("TextButton", {
-					Size = UDim2.new(1, 0, 0, 22),
-					BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-					BackgroundTransparency = 0.2,
-					AutoButtonColor = false,
-					Font = Enum.Font.Gotham,
-					TextSize = 11,
-					TextColor3 = Color3.fromRGB(190, 190, 190),
-					Text = tostring(opt),
-					LayoutOrder = i,
-					Parent = list,
-				})
-				optBtn.MouseButton1Click:Connect(function()
-					current = opt
-					currentLabel.Text = tostring(opt)
-					list.Visible = false
-					list.Size = UDim2.new(1, 0, 0, 0)
-					if argstable.Function then task.spawn(argstable.Function, opt) end
-				end)
-			end
-			list.Size = UDim2.new(1, 0, 0, #options * 23)
-		end
-		row.MouseButton1Click:Connect(function()
-			list.Visible = not list.Visible
-		end)
-		dropdownapi.Refresh = rebuild
-		dropdownapi.GetValue = function() return current end
-		rebuild(argstable.Options or {})
-		if argstable.Function then task.spawn(argstable.Function, current) end
-		return dropdownapi
-	end
-    	api.CreateTextBox = function(argstable)
-		local row = make("Frame", {
-			Size = UDim2.new(1, -8, 0, 30),
-			Position = UDim2.fromOffset(4, 0),
-			BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-			BackgroundTransparency = 0.3,
-			LayoutOrder = 500 + order,
-			Parent = MainWindow,
-		})
-		round(row, 3)
-		local box = make("TextBox", {
-			Size = UDim2.new(1, -12, 1, -8),
-			Position = UDim2.fromOffset(6, 4),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(210, 210, 210),
-			PlaceholderText = argstable.Placeholder or argstable.Name,
-			PlaceholderColor3 = Color3.fromRGB(110, 110, 110),
-			Text = "",
-			ClearTextOnFocus = false,
-			Parent = row,
-		})
-		box.FocusLost:Connect(function()
-			if argstable.Function then task.spawn(argstable.Function, box.Text) end
-		end)
-		return { GetValue = function() return box.Text end }
-	end
-
-	-- window
-	api.CreateMainWindow = function()
-		return MainWindow
-	end
-	api.CreateWindow = function(argstable)
-		local frame = make("Frame", {
-			Name = argstable.Name,
-			Position = UDim2.fromOffset(150, 8),
-			Size = UDim2.fromOffset(212, 120),
-			BackgroundColor3 = Color3.fromRGB(26, 25, 26),
-			BackgroundTransparency = 0.04,
-			Visible = false,
-			Parent = MainGui,
-		})
-		round(frame, 4)
-		stroke(frame)
-		local titleBar = make("Frame", {
-			Size = UDim2.new(1, 0, 0, 34),
-			BackgroundTransparency = 1,
-			Parent = frame,
-		})
-		draggable(frame, titleBar)
-		make("TextLabel", {
-			Size = UDim2.new(1, -20, 0, 14),
-			Position = UDim2.fromOffset(10, 10),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.GothamBold,
-			TextSize = 13,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextColor3 = Color3.fromRGB(220, 220, 220),
-			Text = string.upper(argstable.Name),
-			Parent = titleBar,
-		})
-		local line = make("Frame", {
-			Size = UDim2.new(1, -16, 0, 1),
-			Position = UDim2.new(0, 8, 1, -1),
-			BackgroundColor3 = Color3.fromRGB(38, 37, 38),
-			BorderSizePixel = 0,
-			Parent = titleBar,
-		})
-		local list = make("ScrollingFrame", {
-			Size = UDim2.new(1, 0, 1, -38),
-			Position = UDim2.fromOffset(0, 36),
-			BackgroundTransparency = 1,
-			BorderSizePixel = 0,
-			ScrollBarThickness = 3,
-			ScrollBarImageColor3 = Color3.fromRGB(60, 60, 60),
-			CanvasSize = UDim2.new(),
-			Parent = frame,
-		})
-		local layout = make("UIListLayout", {
-			Padding = UDim.new(0, 2),
-			SortOrder = Enum.SortOrder.LayoutOrder,
-		}, list)
-		layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-			list.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 8)
-			frame.Size = UDim2.new(0, 212, 0, math.clamp(layout.AbsoluteContentSize.Y + 46, 90, 460))
-		end)
-
-		local windowapi = { Name = argstable.Name, Frame = frame, Visible = false }
-		local sortIndex = 0
-
-		windowapi.SetVisible = function(bool)
-			windowapi.Visible = bool
-			frame.Visible = bool
-			local btn = api.Objects[argstable.Name]
-			if btn then
-				-- silent: the nav button's own callback calls back into SetVisible
-				btn.ToggleButton(bool, true)
-			end
-		end
-
-		local function panel(parent, orderValue)
-			local container = make("Frame", {
-				Size = UDim2.new(1, 0, 0, 0),
-				BackgroundTransparency = 1,
-				LayoutOrder = orderValue,
-				Parent = parent,
-			})
-			local pLayout = make("UIListLayout", {
-				Padding = UDim.new(0, 2),
-				SortOrder = Enum.SortOrder.LayoutOrder,
-			}, container)
-			container.AutomaticSize = Enum.AutomaticSize.Y
-			return container, pLayout
-		end
-
-		local function buildControls(target, parentContainer, orderBase)
-			local ctrl = {}
-			local idx = orderBase
-
-			local function nextOrder()
-				idx = idx + 1
-				return idx
-			end
-
-			local function miniToggle(argstable2)
-				local row = make("TextButton", {
-					Size = UDim2.new(1, -12, 0, 24),
-					Position = UDim2.fromOffset(12, 0),
-					BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-					BackgroundTransparency = 0.45,
-					AutoButtonColor = false,
-					Text = "",
-					LayoutOrder = nextOrder(),
-					Parent = parentContainer,
-				})
-				round(row, 3)
-				make("TextLabel", {
-					Size = UDim2.new(1, -50, 1, 0),
-					Position = UDim2.fromOffset(8, 0),
-					BackgroundTransparency = 1,
-					Font = Enum.Font.Gotham,
-					TextSize = 11,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					TextColor3 = Color3.fromRGB(185, 185, 185),
-					Text = argstable2.Name,
-					Parent = row,
-				})
-				local track = make("Frame", {
-					Size = UDim2.fromOffset(26, 13),
-					Position = UDim2.new(1, -33, 0.5, -6),
-					BackgroundColor3 = Color3.fromRGB(54, 54, 54),
-					Parent = row,
-				})
-				round(track, 8)
-				local knob = make("Frame", {
-					Size = UDim2.fromOffset(9, 9),
-					Position = UDim2.fromOffset(2, 2),
-					BackgroundColor3 = Color3.fromRGB(200, 200, 200),
-					Parent = track,
-				})
-				round(knob, 8)
-				local t = { Enabled = false }
-				t.ToggleButton = function(bool, first)
-					t.Enabled = bool
-					local info = TweenInfo.new(first and 0 or 0.12)
-					TweenService:Create(knob, info, { Position = UDim2.fromOffset(bool and 15 or 2, 2) }):Play()
-					TweenService:Create(track, info, { BackgroundColor3 = bool and api.Accent or Color3.fromRGB(54, 54, 54) }):Play()
-					if argstable2.Function then task.spawn(argstable2.Function, bool) end
-				end
-				row.MouseButton1Click:Connect(function() t.ToggleButton(not t.Enabled, false) end)
-				attachTooltip(row, argstable2.HoverText)
-				api.Registry[target.Name .. "_" .. argstable2.Name] = {
-					Type = "Toggle",
-					Set = function(v) t.ToggleButton(v, true) end,
-					Get = function() return t.Enabled end,
-				}
-				if argstable2.Default ~= nil then t.ToggleButton(argstable2.Default, true) end
-				return t
-			end
-
-			local function miniSlider(argstable2)
-				local row = make("Frame", {
-					Size = UDim2.new(1, -12, 0, 34),
-					Position = UDim2.fromOffset(12, 0),
-					BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-					BackgroundTransparency = 0.45,
-					LayoutOrder = nextOrder(),
-					Parent = parentContainer,
-				})
-				round(row, 3)
-				make("TextLabel", {
-					Size = UDim2.new(1, -20, 0, 13),
-					Position = UDim2.fromOffset(8, 4),
-					BackgroundTransparency = 1,
-					Font = Enum.Font.Gotham,
-					TextSize = 11,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					TextColor3 = Color3.fromRGB(185, 185, 185),
-					Text = argstable2.Name,
-					Parent = row,
-				})
-				local valueLabel = make("TextLabel", {
-					Size = UDim2.new(0, 60, 0, 13),
-					Position = UDim2.new(1, -68, 0, 4),
-					BackgroundTransparency = 1,
-					Font = Enum.Font.Gotham,
-					TextSize = 11,
-					TextXAlignment = Enum.TextXAlignment.Right,
-					TextColor3 = api.Accent,
-					Text = "",
-					Parent = row,
-				})
-				local bar = make("Frame", {
-					Size = UDim2.new(1, -16, 0, 4),
-					Position = UDim2.fromOffset(8, 22),
-					BackgroundColor3 = Color3.fromRGB(54, 54, 54),
-					Parent = row,
-				})
-				round(bar, 3)
-				local fill = make("Frame", {
-					Size = UDim2.new(0, 0, 1, 0),
-					BackgroundColor3 = api.Accent,
-					BorderSizePixel = 0,
-					Parent = bar,
-				})
-				round(fill, 3)
-				local value = argstable2.Default or argstable2.Min
-				local decimals = argstable2.Decimals or 0
-				local sapi = {}
-				local function setValue(val, silent)
-					val = math.clamp(val, argstable2.Min, argstable2.Max)
-					if decimals == 0 then val = math.floor(val + 0.5) end
-					value = val
-					fill.Size = UDim2.new((val - argstable2.Min) / (argstable2.Max - argstable2.Min), 0, 1, 0)
-					valueLabel.Text = tostring(val) .. (argstable2.Suffix or "")
-					if not silent and argstable2.Function then argstable2.Function(val) end
-				end
-				sapi.SetValue = setValue
-				sapi.GetValue = function() return value end
-				local dragging = false
-				bar.InputBegan:Connect(function(input)
-					if input.UserInputType == Enum.UserInputType.MouseButton1 then
-						dragging = true
-						setValue(argstable2.Min + (argstable2.Max - argstable2.Min) * math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1))
-					end
-				end)
-				UIS.InputChanged:Connect(function(input)
-					if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-						setValue(argstable2.Min + (argstable2.Max - argstable2.Min) * math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1))
-					end
-				end)
-				UIS.InputEnded:Connect(function(input)
-					if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
-				end)
-				attachTooltip(row, argstable2.HoverText)
-				api.Registry[target.Name .. "_" .. argstable2.Name] = {
-					Type = "Slider",
-					Set = function(v) setValue(v, true) end,
-					Get = function() return value end,
-				}
-				setValue(value, true)
-				if argstable2.Function then task.spawn(argstable2.Function, value) end
-				return sapi
-			end
-
-			local function miniDropdown(argstable2)
-				local row = make("TextButton", {
-					Size = UDim2.new(1, -12, 0, 30),
-					Position = UDim2.fromOffset(12, 0),
-					BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-					BackgroundTransparency = 0.45,
-					AutoButtonColor = false,
-					Text = "",
-					LayoutOrder = nextOrder(),
-					Parent = parentContainer,
-				})
-				round(row, 3)
-				make("TextLabel", {
-					Size = UDim2.new(1, -16, 0, 12),
-					Position = UDim2.fromOffset(8, 3),
-					BackgroundTransparency = 1,
-					Font = Enum.Font.Gotham,
-					TextSize = 10,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					TextColor3 = Color3.fromRGB(120, 120, 120),
-					Text = argstable2.Name,
-					Parent = row,
-				})
-				local current = argstable2.Default or argstable2.Options[1]
-				local currentLabel = make("TextLabel", {
-					Size = UDim2.new(1, -16, 0, 14),
-					Position = UDim2.fromOffset(8, 14),
-					BackgroundTransparency = 1,
-					Font = Enum.Font.GothamBold,
-					TextSize = 11,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					TextColor3 = api.Accent,
-					Text = tostring(current),
-					Parent = row,
-				})
-				local listFrame = make("Frame", {
-					Size = UDim2.new(1, 0, 0, 0),
-					Position = UDim2.fromOffset(0, 31),
-					BackgroundColor3 = Color3.fromRGB(24, 23, 24),
-					Visible = false,
-					Parent = row,
-				})
-				make("UIListLayout", { Padding = UDim.new(0, 1) }, listFrame)
-				local dapi = {}
-				local function selectOption(opt)
-					current = opt
-					currentLabel.Text = tostring(opt)
-					listFrame.Visible = false
-					listFrame.Size = UDim2.new(1, 0, 0, 0)
-					if argstable2.Function then task.spawn(argstable2.Function, opt) end
-				end
-				local function rebuild(options)
-					for _, c in ipairs(listFrame:GetChildren()) do
-						if c:IsA("TextButton") then c:Destroy() end
-					end
-					for i, opt in ipairs(options) do
-						local b = make("TextButton", {
-							Size = UDim2.new(1, 0, 0, 21),
-							BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-							BackgroundTransparency = 0.2,
-							AutoButtonColor = false,
-							Font = Enum.Font.Gotham,
-							TextSize = 11,
-							TextColor3 = Color3.fromRGB(190, 190, 190),
-							Text = tostring(opt),
-							LayoutOrder = i,
-							Parent = listFrame,
-						})
-						b.MouseButton1Click:Connect(function()
-							selectOption(opt)
-						end)
-					end
-					listFrame.Size = UDim2.new(1, 0, 0, #options * 22)
-				end
-				row.MouseButton1Click:Connect(function() listFrame.Visible = not listFrame.Visible end)
-				dapi.Refresh = rebuild
-				dapi.GetValue = function() return current end
-				dapi.Select = selectOption
-				rebuild(argstable2.Options)
-				api.Registry[target.Name .. "_" .. argstable2.Name] = {
-					Type = "Dropdown",
-					Set = function(v)
-						for _, opt in ipairs(argstable2.Options or {}) do
-							if opt == v then
-								selectOption(opt)
-								return
-							end
-						end
-					end,
-					Get = function() return current end,
-				}
-				if argstable2.Function then task.spawn(argstable2.Function, current) end
-				return dapi
-			end
-
-			local function miniButton(argstable2)
-				local row = make("TextButton", {
-					Size = UDim2.new(1, -12, 0, 24),
-					Position = UDim2.fromOffset(12, 0),
-					BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-					BackgroundTransparency = 0.45,
-					AutoButtonColor = false,
-					Font = Enum.Font.Gotham,
-					TextSize = 11,
-					TextColor3 = Color3.fromRGB(199, 199, 199),
-					Text = argstable2.Name,
-					LayoutOrder = nextOrder(),
-					Parent = parentContainer,
-				})
-				round(row, 3)
-				row.MouseButton1Click:Connect(function()
-					if argstable2.Function then task.spawn(argstable2.Function) end
-				end)
-				attachTooltip(row, argstable2.HoverText)
-				return row
-			end
-
-			ctrl.CreateToggle = miniToggle
-			ctrl.CreateSlider = miniSlider
-			ctrl.CreateDropdown = miniDropdown
-			ctrl.CreateButton = miniButton
-			return ctrl
-		end
-
-		windowapi.CreateOptionsButton = function(argstable)
-			sortIndex = sortIndex + 1
-			local myOrder = sortIndex
-			local wrapper = make("Frame", {
-				Size = UDim2.new(1, -6, 0, 24),
-				Position = UDim2.fromOffset(3, 0),
-				BackgroundTransparency = 1,
-				LayoutOrder = myOrder,
-				Parent = list,
-			})
-			make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, wrapper)
-			wrapper.AutomaticSize = Enum.AutomaticSize.Y
-
-			local row = make("TextButton", {
-				Size = UDim2.new(1, 0, 0, 24),
-				BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-				BackgroundTransparency = 0.15,
-				AutoButtonColor = false,
-				Text = "",
-				LayoutOrder = 0,
-				Parent = wrapper,
-			})
-			round(row, 3)
-			local label = make("TextLabel", {
-				Size = UDim2.new(1, -84, 1, 0),
-				Position = UDim2.fromOffset(8, 0),
-				BackgroundTransparency = 1,
-				Font = Enum.Font.Gotham,
-				TextSize = 12,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				TextColor3 = Color3.fromRGB(199, 199, 199),
-				Text = argstable.Name,
-				Parent = row,
-			})
-			local arrow = make("TextButton", {
-				Size = UDim2.fromOffset(14, 14),
-				Position = UDim2.new(1, -56, 0.5, -7),
-				BackgroundTransparency = 1,
-				Font = Enum.Font.GothamBold,
-				TextSize = 12,
-				TextColor3 = Color3.fromRGB(110, 110, 110),
-				Text = "+",
-				Parent = row,
-			})
-			local keybindBtn = make("TextButton", {
-				Size = UDim2.fromOffset(30, 14),
-				Position = UDim2.new(1, -40, 0.5, -7),
-				BackgroundColor3 = Color3.fromRGB(45, 44, 45),
-				BackgroundTransparency = 0.2,
-				AutoButtonColor = false,
-				Font = Enum.Font.Gotham,
-				TextSize = 10,
-				TextColor3 = Color3.fromRGB(150, 150, 150),
-				Text = "",
-				Parent = row,
-			})
-			round(keybindBtn, 3)
-			local track = make("Frame", {
-				Size = UDim2.new(0, 26, 0, 13),
-				Position = UDim2.new(1, -14, 0.5, -6),
-				BackgroundColor3 = Color3.fromRGB(54, 54, 54),
-				Parent = row,
-			})
-			round(track, 8)
-			local knob = make("Frame", {
-				Size = UDim2.fromOffset(9, 9),
-				Position = UDim2.fromOffset(2, 2),
-				BackgroundColor3 = Color3.fromRGB(200, 200, 200),
-				Parent = track,
-			})
-			round(knob, 8)
-
-			local buttonapi = { Name = argstable.Name, Enabled = false, Keybind = "" }
-			local panelOpen = false
-			local container = panel(wrapper, 1)
-			container.Visible = false
-			local controls = buildControls(buttonapi, container, 0)
-			buttonapi.CreateToggle = controls.CreateToggle
-			buttonapi.CreateSlider = controls.CreateSlider
-			buttonapi.CreateDropdown = controls.CreateDropdown
-			buttonapi.CreateButton = controls.CreateButton
-
-			buttonapi.ToggleButton = function(bool, first)
-				buttonapi.Enabled = bool
-				local info = TweenInfo.new(first and 0 or 0.12)
-				TweenService:Create(knob, info, { Position = UDim2.fromOffset(bool and 15 or 2, 2) }):Play()
-				TweenService:Create(track, info, { BackgroundColor3 = bool and api.Accent or Color3.fromRGB(54, 54, 54) }):Play()
-				label.TextColor3 = bool and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(199, 199, 199)
-				if bool then
-					row.BackgroundColor3 = api.Accent
-					row.BackgroundTransparency = 0.78
-				else
-					row.BackgroundColor3 = Color3.fromRGB(31, 30, 31)
-					row.BackgroundTransparency = 0.15
-				end
-				if api.ToggleNotifications and not first then
-					api.CreateNotification(argstable.Name, bool and "Enabled" or "Disabled", 2)
-				end
-				if argstable.Function then
-					task.spawn(argstable.Function, bool)
-				end
-			end
-
-			buttonapi.SetKeybind = function(key)
-				buttonapi.Keybind = key or ""
-				keybindBtn.Text = buttonapi.Keybind
-				keybindBtn.Visible = buttonapi.Keybind ~= ""
-			end
-
-			local capturing = false
-			keybindBtn.MouseButton1Click:Connect(function()
-				capturing = true
-				keybindBtn.Text = "..."
+			if not frame then return end
+			frame.MouseEnter:Connect(function()
+				if not api.Tooltips then return end
+				local abs = frame.AbsolutePosition
+				Tooltip.Position = UDim2.fromOffset(abs.X, abs.Y + frame.AbsoluteSize.Y + 4)
+				Tooltip.Text = text
+				Tooltip.Visible = true
 			end)
+			frame.MouseLeave:Connect(function()
+				Tooltip.Visible = false
+			end)
+		end)
+	end
+	api.AttachTooltip = attachTooltip
 
-			UIS.InputBegan:Connect(function(input, processed)
-				if capturing and input.UserInputType == Enum.UserInputType.Keyboard then
-					capturing = false
-					if input.KeyCode == Enum.KeyCode.Backspace then
-						buttonapi.SetKeybind("")
-					else
-						buttonapi.SetKeybind(input.KeyCode.Name)
-					end
-					return
+	local function register(key, setFn, getFn, kind)
+		api.Registry[key] = { Type = kind, Set = setFn, Get = getFn }
+	end
+	api.Register = register
+
+	-- control factories ----------------------------------------------
+	api.Toggle = function(tab, page, opts)
+		local key = opts.Key or opts.Name
+		local element = tab:CreateToggle({
+			Name = opts.Name,
+			CurrentValue = opts.Default or false,
+			Callback = function(state)
+				if opts.Function then task.spawn(opts.Function, state) end
+				if opts.Module and api.ToggleNotifications and not api.SuppressNotify then
+					api.CreateNotification(opts.NotifyName or opts.Name, state and "Enabled" or "Disabled", 2)
 				end
-				if not processed and buttonapi.Keybind ~= "" and input.KeyCode.Name == buttonapi.Keybind then
-					buttonapi.ToggleButton(not buttonapi.Enabled, false)
-				end
-			end)
-
-			row.MouseButton1Click:Connect(function()
-				buttonapi.ToggleButton(not buttonapi.Enabled, false)
-			end)
-			arrow.MouseButton1Click:Connect(function()
-				panelOpen = not panelOpen
-				container.Visible = panelOpen
-				arrow.Text = panelOpen and "-" or "+"
-			end)
-
-			attachTooltip(row, argstable.HoverText)
-			api.Registry["MOD_" .. argstable.Name] = {
-				Type = "Toggle",
-				Set = function(v) buttonapi.ToggleButton(v, true) end,
-				Get = function() return buttonapi.Enabled end,
-			}
-			if argstable.Default ~= nil then
-				buttonapi.ToggleButton(argstable.Default, true)
-			end
-			return buttonapi
-		end
-
-		windowapi.CreateToggle = function(argstable)
-			return buildControls(windowapi, list, 0).CreateToggle(argstable)
-		end
-		windowapi.CreateSlider = function(argstable)
-			return buildControls(windowapi, list, 0).CreateSlider(argstable)
-		end
-		windowapi.CreateDropdown = function(argstable)
-			return buildControls(windowapi, list, 0).CreateDropdown(argstable)
-		end
-		windowapi.CreateButton = function(argstable)
-			return buildControls(windowapi, list, 0).CreateButton(argstable)
-		end
-
-		-- window-level accent picker (lives inside the window's scrolling list)
-		windowapi.CreateColorSlider = function(name, callback)
-			local row = make("Frame", {
-				Size = UDim2.new(1, -12, 0, 40),
-				Position = UDim2.fromOffset(12, 0),
-				BackgroundColor3 = Color3.fromRGB(31, 30, 31),
-				BackgroundTransparency = 0.45,
-				LayoutOrder = 0,
-				Parent = list,
-			})
-			round(row, 3)
-			make("TextLabel", {
-				Size = UDim2.new(1, -16, 0, 12),
-				Position = UDim2.fromOffset(8, 4),
-				BackgroundTransparency = 1,
-				Font = Enum.Font.Gotham,
-				TextSize = 10,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				TextColor3 = Color3.fromRGB(120, 120, 120),
-				Text = name,
-				Parent = row,
-			})
-			local swatch = make("Frame", {
-				Size = UDim2.new(1, -16, 0, 12),
-				Position = UDim2.fromOffset(8, 21),
-				BackgroundColor3 = api.Accent,
-				BorderSizePixel = 0,
-				Parent = row,
-			})
-			round(swatch, 3)
-			make("UIGradient", {
-				Color = ColorSequence.new({
-					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
-					ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 255, 0)),
-					ColorSequenceKeypoint.new(0.33, Color3.fromRGB(0, 255, 0)),
-					ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 255, 255)),
-					ColorSequenceKeypoint.new(0.66, Color3.fromRGB(0, 0, 255)),
-					ColorSequenceKeypoint.new(0.83, Color3.fromRGB(255, 0, 255)),
-					ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 0)),
-				}),
-			}, swatch)
-			local dragging = false
-			local function apply(x)
-				local rel = math.clamp((x - swatch.AbsolutePosition.X) / swatch.AbsoluteSize.X, 0, 1)
-				local color = Color3.fromHSV(rel, 0.9, 1)
-				api.Accent = color
-				swatch.BackgroundColor3 = color
-				api.UpdateTheme()
-				if callback then task.spawn(callback, color) end
-			end
-			swatch.InputBegan:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 then
-					dragging = true
-					apply(input.Position.X)
-				end
-			end)
-			UIS.InputChanged:Connect(function(input)
-				if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-					apply(input.Position.X)
-				end
-			end)
-			UIS.InputEnded:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
-			end)
-			attachTooltip(row, "Drag to change the accent colour.")
-			return { SetValue = function() end }
-		end
-
-		api.Windows[argstable.Name] = windowapi
-		return windowapi
+			end,
+		})
+		register(key, function(v) element:Set(v) end, function() return element.CurrentValue end, "Toggle")
+		attachTooltip(page, opts.Name, opts.HoverText)
+		return element
 	end
 
-	api.UpdateTheme = function()
-		for _, btn in pairs(api.Objects) do
-			if btn.Enabled then
-				-- refreshed through toggle callbacks
-			end
-		end
+	api.Slider = function(tab, page, opts)
+		local step = opts.Increment or ((opts.Decimals and opts.Decimals > 0) and (10 ^ -opts.Decimals) or 1)
+		local element = tab:CreateSlider({
+			Name = opts.Name,
+			Range = { opts.Min, opts.Max },
+			Increment = step,
+			Suffix = opts.Suffix,
+			CurrentValue = opts.Default or opts.Min,
+			Callback = function(v)
+				if opts.Function then opts.Function(v) end
+			end,
+		})
+		register(opts.Key or opts.Name, function(v) element:Set(v) end, function() return element.CurrentValue end, "Slider")
+		attachTooltip(page, opts.Name, opts.HoverText)
+		return element
 	end
 
+	api.Dropdown = function(tab, page, opts)
+		local element = tab:CreateDropdown({
+			Name = opts.Name,
+			Options = opts.Options,
+			CurrentOption = opts.Default or opts.Options[1],
+			Callback = function(selected)
+				local value = type(selected) == "table" and selected[1] or selected
+				if opts.Function then task.spawn(opts.Function, value) end
+			end,
+		})
+		register(opts.Key or opts.Name, function(v) element:Set(v) end, function()
+			local cur = element.CurrentOption
+			return type(cur) == "table" and (cur[1] or "") or (cur or "")
+		end, "Dropdown")
+		attachTooltip(page, opts.Name, opts.HoverText)
+		return element
+	end
+
+	api.Button = function(tab, page, opts)
+		local element = tab:CreateButton({
+			Name = opts.Name,
+			Callback = function()
+				if opts.Function then task.spawn(opts.Function) end
+			end,
+		})
+		attachTooltip(page, opts.Name, opts.HoverText)
+		return element
+	end
+
+	api.Keybind = function(tab, page, opts)
+		local element = tab:CreateKeybind({
+			Name = opts.Name,
+			CurrentKeybind = opts.Default or "E",
+			HoldToInteract = false,
+			Callback = function()
+				if opts.Function then task.spawn(opts.Function) end
+			end,
+		})
+		attachTooltip(page, opts.Name, opts.HoverText)
+		return element
+	end
+
+	-- accent ----------------------------------------------------------
+	local themeToken = 0
+	local function applyAccent(color)
+		api.Accent = color
+		Restore.BackgroundColor3 = color
+		themeToken = themeToken + 1
+		local token = themeToken
+		task.delay(0.8, function()
+			if token ~= themeToken then return end
+			pcall(function() Window.ModifyTheme(buildTheme(api.Accent)) end)
+		end)
+	end
+	api.ApplyAccent = applyAccent
+
+	-- visibility ------------------------------------------------------
+	local function setGuiVisible(bool)
+		pcall(function() Rayfield:SetVisibility(bool) end)
+		Restore.Visible = not bool
+		Tooltip.Visible = false
+		keyHeld = UserInputService:IsKeyDown(api.GuiKey)
+	end
+	api.SetGuiVisible = setGuiVisible
+	api.GetGuiVisible = function()
+		local ok, visible = pcall(function() return Rayfield:IsVisible() end)
+		return ok and visible or false
+	end
+	api.ToggleGui = function()
+		setGuiVisible(not api.GetGuiVisible())
+	end
+
+	api.SetGuiKey = function(code)
+		api.GuiKey = code or Enum.KeyCode.RightControl
+		keyHeld = UserInputService:IsKeyDown(api.GuiKey)
+		if api.RefreshKeyHint then api.RefreshKeyHint() end
+	end
+
+	table.insert(keyConns, Restore.MouseButton1Click:Connect(function()
+		setGuiVisible(true)
+	end))
+
+	table.insert(keyConns, UserInputService.InputBegan:Connect(function(input, processed)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		if input.KeyCode ~= api.GuiKey then return end
+		if keyHeld then return end
+		if UserInputService:GetFocusedTextBox() then return end
+		keyHeld = true
+		api.ToggleGui()
+	end))
+
+	table.insert(keyConns, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == api.GuiKey then
+			keyHeld = false
+		end
+	end))
+
+	table.insert(keyConns, UserInputService.WindowFocusReleased:Connect(function()
+		keyHeld = false
+	end))
+
+	table.insert(keyConns, RunService.RenderStepped:Connect(function()
+		if UserInputService:GetFocusedTextBox() then
+			keyHeld = UserInputService:IsKeyDown(api.GuiKey)
+			return
+		end
+		local down = UserInputService:IsKeyDown(api.GuiKey)
+		if down and not keyHeld then
+			keyHeld = true
+			api.ToggleGui()
+		elseif not down and keyHeld then
+			keyHeld = false
+		end
+	end))
+
+	-- keeps the bubble honest if Rayfield's own hotkey is used
+	task.spawn(function()
+		while true do
+			task.wait(0.25)
+			local visible = api.GetGuiVisible()
+			if Restore.Visible == visible then
+				Restore.Visible = not visible
+			end
+		end
+	end)
+
+	api.DisconnectKeybind = function()
+		for _, conn in ipairs(keyConns) do
+			pcall(function() conn:Disconnect() end)
+		end
+		keyConns = {}
+	end
+
+	-- config ----------------------------------------------------------
 	api.SaveSettings = function()
 		if not writefile then return end
 		local data = {}
@@ -1322,104 +423,26 @@ local UI = (function()
 			pcall(writefile, "MM2Sentinel/config.json", encoded)
 		end
 	end
-    	api.LoadSettings = function()
+
+	api.LoadSettings = function()
 		if not (isfile and readfile) then return end
 		if not isfile("MM2Sentinel/config.json") then return end
 		local ok, decoded = pcall(function()
 			return game:GetService("HttpService"):JSONDecode(readfile("MM2Sentinel/config.json"))
 		end)
 		if not ok or type(decoded) ~= "table" then return end
+		api.SuppressNotify = true
 		for name, val in pairs(decoded) do
 			if name == "__accent" and type(val) == "table" then
 				api.Accent = Color3.new(val[1], val[2], val[3])
+				pcall(function() Window.ModifyTheme(buildTheme(api.Accent)) end)
 			elseif api.Registry[name] then
 				pcall(api.Registry[name].Set, val)
 			end
 		end
-	end
-
-	-- GUI toggle keybind -------------------------------------------------
-	-- Two paths feed one latch so a press toggles exactly once:
-	--   1) InputBegan, which still fires when the game marks RCTRL as
-	--      processed (gameProcessedEvent = true) -- why the old build looked dead.
-	--   2) RenderStepped polling as a fallback for executors that never deliver
-	--      modifier keys, with a latch reset so a held key can't wedge the toggle.
-	-- keyHeld is the latch: whichever path sees the press first wins and the
-	-- other one returns early. No time-based debounce, so fast double-taps work.
-	local Restore = make("TextButton", {
-		Name = "Restore",
-		Size = UDim2.fromOffset(22, 22),
-		Position = UDim2.fromOffset(8, 8),
-		BackgroundColor3 = api.Accent,
-		BackgroundTransparency = 0.1,
-		AutoButtonColor = false,
-		Font = Enum.Font.GothamBold,
-		TextSize = 12,
-		TextColor3 = Color3.fromRGB(255, 255, 255),
-		Text = "S",
-		Visible = false,
-		Parent = NotifGui,
-	})
-	round(Restore, 4)
-	stroke(Restore, api.Accent, 1)
-
-	local function setGuiVisible(bool)
-		guiVisible = bool
-		MainGui.Enabled = bool
-		NotifGui.Enabled = true
-		Restore.Visible = not bool
-		Tooltip.Visible = false
-		keyHeld = UIS:IsKeyDown(api.GuiKey)
-	end
-	api.SetGuiVisible = setGuiVisible
-	api.GetGuiVisible = function() return guiVisible end
-
-	api.ToggleGui = function()
-		setGuiVisible(not guiVisible)
-	end
-
-	table.insert(keyConns, Restore.MouseButton1Click:Connect(function()
-		setGuiVisible(true)
-	end))
-
-	table.insert(keyConns, UIS.InputBegan:Connect(function(input, processed)
-		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
-		if input.KeyCode ~= api.GuiKey then return end
-		if keyHeld then return end -- the poll already handled this press
-		if UIS:GetFocusedTextBox() then return end
-		keyHeld = true
-		api.ToggleGui()
-	end))
-
-	table.insert(keyConns, UIS.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == api.GuiKey then
-			keyHeld = false
-		end
-	end))
-
-	table.insert(keyConns, UIS.WindowFocusReleased:Connect(function()
-		keyHeld = false
-	end))
-
-	table.insert(keyConns, RunService.RenderStepped:Connect(function()
-		if UIS:GetFocusedTextBox() then
-			keyHeld = UIS:IsKeyDown(api.GuiKey)
-			return
-		end
-		local down = UIS:IsKeyDown(api.GuiKey)
-		if down and not keyHeld then
-			keyHeld = true
-			api.ToggleGui()
-		elseif not down and keyHeld then
-			keyHeld = false
-		end
-	end))
-
-	api.DisconnectKeybind = function()
-		for _, conn in ipairs(keyConns) do
-			pcall(function() conn:Disconnect() end)
-		end
-		keyConns = {}
+		task.delay(0.5, function()
+			api.SuppressNotify = false
+		end)
 	end
 
 	return api
@@ -1997,7 +1020,7 @@ local function fireGunAt(position)
 			break
 		end
 	end
-    	if remote then
+	if remote then
 		pcall(function() remote:FireServer(position) end)
 	end
 	pcall(function() gun:Activate() end)
@@ -2526,127 +1549,222 @@ local function autoCollectLoop()
 end
 
 ---------------------------------------------------------------------
--- WINDOWS
+-- TABS
 ---------------------------------------------------------------------
-local GUI = UI.CreateMainWindow()
-
-local Combat = UI.CreateWindow({ Name = "Combat" })
-local Blatant = UI.CreateWindow({ Name = "Blatant" })
-local Render = UI.CreateWindow({ Name = "Render" })
-local Utility = UI.CreateWindow({ Name = "Utility" })
-local World = UI.CreateWindow({ Name = "World" })
-local Settings = UI.CreateWindow({ Name = "Settings" })
-
-UI.CreateButton({ Name = "Combat", Function = function(v) Combat.SetVisible(v) end })
-UI.CreateButton({ Name = "Blatant", Function = function(v) Blatant.SetVisible(v) end })
-UI.CreateButton({ Name = "Render", Function = function(v) Render.SetVisible(v) end })
-UI.CreateButton({ Name = "Utility", Function = function(v) Utility.SetVisible(v) end })
-UI.CreateButton({ Name = "World", Function = function(v) World.SetVisible(v) end })
-UI.CreateDivider("Config")
-UI.CreateButton({ Name = "Settings", Function = function(v) Settings.SetVisible(v) end })
-
-Combat.SetVisible(true)
+local CombatTab, CombatPage = UI.CreateTab("Combat", "swords")
+local BlatantTab, BlatantPage = UI.CreateTab("Blatant", "zap")
+local RenderTab, RenderPage = UI.CreateTab("Render", "eye")
+local UtilityTab, UtilityPage = UI.CreateTab("Utility", "wrench")
+local WorldTab, WorldPage = UI.CreateTab("World", "globe")
+local SettingsTab, SettingsPage = UI.CreateTab("Settings", "settings")
 
 ---------------------------------------------------------------------
 -- COMBAT UI
 ---------------------------------------------------------------------
-local KillAuraBtn = Combat.CreateOptionsButton({
+CombatTab:CreateSection("Kill Aura")
+UI.Toggle(CombatTab, CombatPage, {
 	Name = "Kill Aura",
+	Module = true,
 	Function = function(v) S.KillAura = v end,
 	HoverText = "Swing the knife at anyone in range, through walls.",
 })
-KillAuraBtn.CreateSlider({ Name = "Range", Min = 5, Max = 300, Default = 30, Suffix = "m", Function = function(v) S.KillAuraRange = v end })
-KillAuraBtn.CreateSlider({ Name = "Hit Delay", Min = 0.05, Max = 0.5, Default = 0.12, Decimals = 2, Suffix = "s", Function = function(v) S.KillAuraDelay = v end })
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Range", Key = "Kill Aura_Range",
+	Min = 5, Max = 300, Default = 30, Suffix = "m",
+	Function = function(v) S.KillAuraRange = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Hit Delay", Key = "Kill Aura_Hit Delay",
+	Min = 0.05, Max = 0.5, Default = 0.12, Decimals = 2, Suffix = "s",
+	Function = function(v) S.KillAuraDelay = v end,
+})
 
-local AimbotBtn = Combat.CreateOptionsButton({
+CombatTab:CreateSection("Aimbot")
+UI.Toggle(CombatTab, CombatPage, {
 	Name = "Aimbot",
+	Module = true,
 	Function = function(v) S.Aimbot = v end,
 	HoverText = "Camera locks onto the selected role.",
 })
-AimbotBtn.SetKeybind("E")
-AimbotBtn.CreateDropdown({ Name = "Target", Options = { "Murderer", "Sheriff", "Nearest" }, Default = "Murderer", Function = function(v) S.AimbotTarget = v end })
-AimbotBtn.CreateSlider({ Name = "FOV", Min = 20, Max = 400, Default = 140, Function = function(v) S.AimbotFOV = v end })
-AimbotBtn.CreateSlider({ Name = "Smoothing", Min = 0, Max = 0.95, Default = 0.4, Decimals = 2, Function = function(v) S.AimbotSmooth = v end })
-AimbotBtn.CreateSlider({ Name = "Prediction", Min = 0, Max = 0.5, Default = 0.12, Decimals = 2, Suffix = "s", Function = function(v) S.AimbotPrediction = v end })
+UI.Keybind(CombatTab, CombatPage, {
+	Name = "Aimbot Key", Default = "E",
+	Function = function()
+		local el = UI.Registry["MOD_Aimbot"]
+		local current = el and el.Get()
+		local toggleEl = UI.Registry["MOD_Aimbot"]
+		if toggleEl then toggleEl.Set(not current) end
+	end,
+	HoverText = "Hotkey for the aimbot. Click the box, then press a key.",
+})
+UI.Dropdown(CombatTab, CombatPage, {
+	Name = "Target", Key = "Aimbot_Target",
+	Options = { "Murderer", "Sheriff", "Nearest" }, Default = "Murderer",
+	Function = function(v) S.AimbotTarget = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "FOV", Key = "Aimbot_FOV",
+	Min = 20, Max = 400, Default = 140,
+	Function = function(v) S.AimbotFOV = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Smoothing", Key = "Aimbot_Smoothing",
+	Min = 0, Max = 0.95, Default = 0.4, Decimals = 2,
+	Function = function(v) S.AimbotSmooth = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Prediction", Key = "Aimbot_Prediction",
+	Min = 0, Max = 0.5, Default = 0.12, Decimals = 2, Suffix = "s",
+	Function = function(v) S.AimbotPrediction = v end,
+})
 
-Combat.CreateOptionsButton({
+CombatTab:CreateSection("Gun")
+UI.Toggle(CombatTab, CombatPage, {
 	Name = "Silent Aim",
 	Function = function(v) S.SilentAim = v end,
 	HoverText = "Bullets hit the target without moving the camera.",
 })
-Combat.CreateOptionsButton({
+UI.Toggle(CombatTab, CombatPage, {
 	Name = "Auto Shoot",
 	Function = function(v) S.AutoShoot = v end,
 	HoverText = "Fires automatically when a target enters FOV.",
 })
-Combat.CreateOptionsButton({
+UI.Toggle(CombatTab, CombatPage, {
 	Name = "Auto Grab Gun",
+	Module = true,
 	Function = function(v) S.AutoGrabGun = v end,
 	HoverText = "Teleports onto a dropped gun the instant it spawns.",
-}).CreateToggle({ Name = "Only when unarmed", Default = true, Function = function(v) S.GrabOnlyUnarmed = v end })
-Combat.CreateButton({ Name = "Grab Gun Now", Function = grabGun })
-Combat.CreateButton({ Name = "Kill Murderer", Function = function() killRole("Murderer") end, HoverText = "Fling-kills the murderer from anywhere." })
-Combat.CreateButton({ Name = "Kill Sheriff", Function = function() killRole("Sheriff") end })
-
-local FlingBtn = Combat.CreateOptionsButton({
-	Name = "Fling Engine",
-	Function = function() end,
-	HoverText = "Expand for the fling controls.",
 })
-FlingBtn.CreateDropdown({ Name = "Method", Options = { "Anchored", "Velocity", "Jitter", "Orbit", "Weld", "Network" }, Default = "Anchored", Function = function(v) S.FlingMethod = v end })
-FlingBtn.CreateSlider({ Name = "Power", Min = 10000, Max = 1000000, Default = 120000, Function = function(v) S.FlingPower = v end })
-FlingBtn.CreateSlider({ Name = "Duration", Min = 0.3, Max = 6, Default = 1.6, Decimals = 1, Suffix = "s", Function = function(v) S.FlingDuration = v end })
-FlingBtn.CreateButton({ Name = "Fling Nearest", Function = flingNearest })
-FlingBtn.CreateButton({ Name = "Fling All", Function = flingAll })
-FlingBtn.CreateToggle({ Name = "Click Fling Tool", Function = function(v)
-	if v then startClickFling() else stopClickFling() end
-end })
-FlingBtn.CreateToggle({ Name = "Touch Fling", Function = function(v)
-	if v then startTouchFling() elseif TouchConn then TouchConn:Disconnect() TouchConn = nil end
-end })
-FlingBtn.CreateToggle({ Name = "Loop Fling", Function = function(v)
-	if v then startLoopFling() else stopLoopFling() end
-end })
-FlingBtn.CreateButton({ Name = "Force Release", Function = function()
-	S.LoopFling = false
-	stopLoopFling()
-	if FlingSession then endFling(FlingSession, true) else restoreCharacter() end
-	notify("Fling", "Reset")
-end })
-FlingBtn.CreateToggle({ Name = "Anti-Fling", Function = function(v) S.AntiFling = v end })
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Only when unarmed", Key = "Auto Grab Gun_Only when unarmed", Default = true,
+	Function = function(v) S.GrabOnlyUnarmed = v end,
+})
+UI.Button(CombatTab, CombatPage, {
+	Name = "Grab Gun Now",
+	Function = grabGun,
+})
+
+CombatTab:CreateSection("Targets")
+UI.Button(CombatTab, CombatPage, {
+	Name = "Kill Murderer",
+	Function = function() killRole("Murderer") end,
+	HoverText = "Fling-kills the murderer from anywhere.",
+})
+UI.Button(CombatTab, CombatPage, {
+	Name = "Kill Sheriff",
+	Function = function() killRole("Sheriff") end,
+})
+
+CombatTab:CreateSection("Fling Engine")
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Fling Engine",
+	Module = true,
+	Function = function() end,
+	HoverText = "Master switch label for the fling controls below.",
+})
+UI.Dropdown(CombatTab, CombatPage, {
+	Name = "Method", Key = "Fling Engine_Method",
+	Options = { "Anchored", "Velocity", "Jitter", "Orbit", "Weld", "Network" }, Default = "Anchored",
+	Function = function(v) S.FlingMethod = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Power", Key = "Fling Engine_Power",
+	Min = 10000, Max = 1000000, Default = 120000,
+	Function = function(v) S.FlingPower = v end,
+})
+UI.Slider(CombatTab, CombatPage, {
+	Name = "Duration", Key = "Fling Engine_Duration",
+	Min = 0.3, Max = 6, Default = 1.6, Decimals = 1, Suffix = "s",
+	Function = function(v) S.FlingDuration = v end,
+})
+UI.Button(CombatTab, CombatPage, { Name = "Fling Nearest", Function = flingNearest })
+UI.Button(CombatTab, CombatPage, { Name = "Fling All", Function = flingAll })
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Click Fling Tool", Key = "Fling Engine_Click Fling Tool",
+	Function = function(v)
+		if v then startClickFling() else stopClickFling() end
+	end,
+})
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Touch Fling", Key = "Fling Engine_Touch Fling",
+	Function = function(v)
+		if v then startTouchFling() elseif TouchConn then TouchConn:Disconnect() TouchConn = nil end
+	end,
+})
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Loop Fling", Key = "Fling Engine_Loop Fling",
+	Function = function(v)
+		if v then startLoopFling() else stopLoopFling() end
+	end,
+})
+UI.Button(CombatTab, CombatPage, {
+	Name = "Force Release",
+	Function = function()
+		S.LoopFling = false
+		stopLoopFling()
+		if FlingSession then endFling(FlingSession, true) else restoreCharacter() end
+		notify("Fling", "Reset")
+	end,
+})
+UI.Toggle(CombatTab, CombatPage, {
+	Name = "Anti-Fling", Key = "Fling Engine_Anti-Fling",
+	Function = function(v) S.AntiFling = v end,
+})
 
 ---------------------------------------------------------------------
 -- BLATANT UI
 ---------------------------------------------------------------------
-Blatant.CreateOptionsButton({
+BlatantTab:CreateSection("Character")
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Invisibility",
+	Module = true,
 	Function = function(v)
 		if v then enableInvis() else disableInvis() end
 	end,
 	HoverText = "Body replicates 5000 studs up, cyan outline stays with you.",
 })
-Blatant.CreateOptionsButton({
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Fly",
+	Module = true,
 	Function = function(v) if v then startFly() else stopFly() end end,
-}).CreateSlider({ Name = "Speed", Min = 10, Max = 300, Default = 55, Function = function(v) S.FlySpeed = v end })
-Blatant.CreateOptionsButton({
+})
+UI.Slider(BlatantTab, BlatantPage, {
+	Name = "Speed", Key = "Fly_Speed",
+	Min = 10, Max = 300, Default = 55,
+	Function = function(v) S.FlySpeed = v end,
+})
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Noclip",
+	Module = true,
 	Function = function(v) S.Noclip = v end,
 })
-Blatant.CreateOptionsButton({
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Speed Hack",
+	Module = true,
 	Function = function(v) S.Speed = v applySpeed() end,
-}).CreateSlider({ Name = "Walk Speed", Min = 16, Max = 250, Default = 90, Function = function(v) S.WalkSpeed = v applySpeed() end })
-Blatant.CreateOptionsButton({
+})
+UI.Slider(BlatantTab, BlatantPage, {
+	Name = "Walk Speed", Key = "Speed Hack_Walk Speed",
+	Min = 16, Max = 250, Default = 90,
+	Function = function(v) S.WalkSpeed = v applySpeed() end,
+})
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Jump Power",
+	Module = true,
 	Function = function(v) S.Jump = v applyJump() end,
-}).CreateSlider({ Name = "Power", Min = 50, Max = 300, Default = 110, Function = function(v) S.JumpPower = v applyJump() end })
-Blatant.CreateOptionsButton({
+})
+UI.Slider(BlatantTab, BlatantPage, {
+	Name = "Power", Key = "Jump Power_Power",
+	Min = 50, Max = 300, Default = 110,
+	Function = function(v) S.JumpPower = v applyJump() end,
+})
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Infinite Jump",
+	Module = true,
 	Function = function(v) S.InfiniteJump = v end,
 })
-Blatant.CreateOptionsButton({
+UI.Toggle(BlatantTab, BlatantPage, {
 	Name = "Anti-Kick",
+	Module = true,
 	Function = function(v) S.AntiKick = v end,
 })
 
@@ -2660,8 +1778,10 @@ end)
 ---------------------------------------------------------------------
 -- RENDER UI
 ---------------------------------------------------------------------
-local ESPBtn = Render.CreateOptionsButton({
+RenderTab:CreateSection("Player ESP")
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "Player ESP",
+	Module = true,
 	Function = function(v)
 		S.ESP = v
 		if v then
@@ -2672,52 +1792,78 @@ local ESPBtn = Render.CreateOptionsButton({
 		end
 	end,
 })
-ESPBtn.CreateToggle({ Name = "Box", Default = true, Function = function(v) S.ESPBox = v end })
-ESPBtn.CreateToggle({ Name = "Health Bar", Default = true, Function = function(v) S.ESPHealth = v end })
-ESPBtn.CreateToggle({ Name = "Chams", Function = function(v) S.ESPChams = v end })
+UI.Toggle(RenderTab, RenderPage, {
+	Name = "Box", Key = "Player ESP_Box", Default = true,
+	Function = function(v) S.ESPBox = v end,
+})
+UI.Toggle(RenderTab, RenderPage, {
+	Name = "Health Bar", Key = "Player ESP_Health Bar", Default = true,
+	Function = function(v) S.ESPHealth = v end,
+})
+UI.Toggle(RenderTab, RenderPage, {
+	Name = "Chams", Key = "Player ESP_Chams",
+	Function = function(v) S.ESPChams = v end,
+})
 
-Render.CreateOptionsButton({
+RenderTab:CreateSection("Items")
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "Item ESP",
+	Module = true,
 	Function = function(v)
 		S.ItemESP = v
 		if v then task.spawn(buildItemESP) end
 	end,
 })
-Render.CreateOptionsButton({
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "Coin ESP",
+	Module = true,
 	Function = function(v)
 		S.CoinESP = v
 		if v then task.spawn(buildItemESP) end
 	end,
 })
-Render.CreateOptionsButton({
+
+RenderTab:CreateSection("Visuals")
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "Fullbright",
+	Module = true,
 	Function = function(v) S.Fullbright = v setFullbright(v) end,
 })
-Render.CreateOptionsButton({
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "X-Ray",
+	Module = true,
 	Function = function(v) S.XRay = v setXRay(v) end,
-}).CreateSlider({ Name = "Alpha", Min = 0.3, Max = 0.95, Default = 0.8, Decimals = 2, Function = function(v)
-	S.XRayAlpha = v
-	if S.XRay then
-		for part in pairs(XRaySaved) do
-			if part.Parent then part.Transparency = v end
+})
+UI.Slider(RenderTab, RenderPage, {
+	Name = "Alpha", Key = "X-Ray_Alpha",
+	Min = 0.3, Max = 0.95, Default = 0.8, Decimals = 2,
+	Function = function(v)
+		S.XRayAlpha = v
+		if S.XRay then
+			for part in pairs(XRaySaved) do
+				if part.Parent then part.Transparency = v end
+			end
 		end
-	end
-end })
-Render.CreateOptionsButton({
+	end,
+})
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "FOV Circle",
+	Module = true,
 	Function = function(v) S.FOVCircle = v setFOVCircle(v) end,
 })
-Render.CreateOptionsButton({
+UI.Toggle(RenderTab, RenderPage, {
 	Name = "Crosshair",
+	Module = true,
 	Function = function(v) S.Crosshair = v setCrosshair(v) end,
 })
 
 ---------------------------------------------------------------------
 -- UTILITY UI
 ---------------------------------------------------------------------
-local PlayerDropdown = Utility.CreateDropdown({ Name = "Player", Options = { "" }, Default = "" })
+UtilityTab:CreateSection("Players")
+local PlayerDropdown = UI.Dropdown(UtilityTab, UtilityPage, {
+	Name = "Player", Options = { "" }, Default = "",
+})
 task.spawn(function()
 	while true do
 		task.wait(2)
@@ -2726,54 +1872,85 @@ task.spawn(function()
 			if plr ~= LP then table.insert(names, plr.Name) end
 		end
 		if #names == 0 then names = { "" } end
-		pcall(PlayerDropdown.Refresh, names)
+		pcall(function() PlayerDropdown:Refresh(names) end)
 	end
 end)
 
-Utility.CreateButton({ Name = "Teleport to Player", Function = function()
-	local plr = Players:FindFirstChild(PlayerDropdown.GetValue())
-	if plr and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
-		teleport(plr.Character.HumanoidRootPart.CFrame)
-	end
-end })
-Utility.CreateButton({ Name = "Spectate Player", Function = function()
-	local plr = Players:FindFirstChild(PlayerDropdown.GetValue())
-	if not plr or not plr.Character then return end
-	if SpectateConn then SpectateConn:Disconnect() end
-	SpectateConn = RunService.RenderStepped:Connect(function()
-		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+local function playerDropdownValue()
+	local cur = PlayerDropdown.CurrentOption
+	if type(cur) == "table" then return cur[1] or "" end
+	return cur or ""
+end
+
+UtilityTab:CreateSection("Teleports")
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Teleport to Player",
+	Function = function()
+		local plr = Players:FindFirstChild(playerDropdownValue())
+		if plr and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+			teleport(plr.Character.HumanoidRootPart.CFrame)
+		end
+	end,
+})
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Spectate Player",
+	Function = function()
+		local plr = Players:FindFirstChild(playerDropdownValue())
+		if not plr or not plr.Character then return end
+		if SpectateConn then SpectateConn:Disconnect() end
+		SpectateConn = RunService.RenderStepped:Connect(function()
+			local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+			if hum then workspace.CurrentCamera.CameraSubject = hum end
+		end)
+	end,
+})
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Stop Spectating",
+	Function = function()
+		if SpectateConn then SpectateConn:Disconnect() SpectateConn = nil end
+		local _, _, hum = getChar()
 		if hum then workspace.CurrentCamera.CameraSubject = hum end
-	end)
-end })
-Utility.CreateButton({ Name = "Stop Spectating", Function = function()
-	if SpectateConn then SpectateConn:Disconnect() SpectateConn = nil end
-	local _, _, hum = getChar()
-	if hum then workspace.CurrentCamera.CameraSubject = hum end
-end })
-Utility.CreateButton({ Name = "Teleport to Map", Function = function()
-	local map = workspace:FindFirstChild("Map") or workspace:FindFirstChild("CurrentMap")
-	local target
-	if map then target = map:FindFirstChildWhichIsA("SpawnLocation", true) or map:FindFirstChildWhichIsA("BasePart", true) end
-	if not target then
-		local list = coins()
-		if list[1] then target = list[1] end
-	end
-	if target then teleport(target.CFrame) else notify("Teleport", "No map detected") end
-end })
-Utility.CreateButton({ Name = "Teleport to Lobby", Function = function()
-	local lobby = workspace:FindFirstChild("Lobby")
-	local target = lobby and (lobby:FindFirstChildWhichIsA("SpawnLocation", true) or lobby:FindFirstChildWhichIsA("BasePart", true))
-	if target then teleport(target.CFrame) else teleport(CFrame.new(0, 60, 0)) end
-end })
-Utility.CreateButton({ Name = "Respawn", Function = function()
-	local char = LP.Character
-	if char then char:BreakJoints() end
-end })
-Utility.CreateButton({ Name = "Rejoin", Function = function()
-	TeleportService:Teleport(game.PlaceId, LP)
-end })
-Utility.CreateOptionsButton({
+	end,
+})
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Teleport to Map",
+	Function = function()
+		local map = workspace:FindFirstChild("Map") or workspace:FindFirstChild("CurrentMap")
+		local target
+		if map then target = map:FindFirstChildWhichIsA("SpawnLocation", true) or map:FindFirstChildWhichIsA("BasePart", true) end
+		if not target then
+			local list = coins()
+			if list[1] then target = list[1] end
+		end
+		if target then teleport(target.CFrame) else notify("Teleport", "No map detected") end
+	end,
+})
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Teleport to Lobby",
+	Function = function()
+		local lobby = workspace:FindFirstChild("Lobby")
+		local target = lobby and (lobby:FindFirstChildWhichIsA("SpawnLocation", true) or lobby:FindFirstChildWhichIsA("BasePart", true))
+		if target then teleport(target.CFrame) else teleport(CFrame.new(0, 60, 0)) end
+	end,
+})
+
+UtilityTab:CreateSection("Session")
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Respawn",
+	Function = function()
+		local char = LP.Character
+		if char then char:BreakJoints() end
+	end,
+})
+UI.Button(UtilityTab, UtilityPage, {
+	Name = "Rejoin",
+	Function = function()
+		TeleportService:Teleport(game.PlaceId, LP)
+	end,
+})
+UI.Toggle(UtilityTab, UtilityPage, {
 	Name = "Anti-AFK",
+	Module = true,
 	Function = function(v)
 		S.AntiAFK = v
 	end,
@@ -2789,68 +1966,60 @@ end)
 ---------------------------------------------------------------------
 -- WORLD UI
 ---------------------------------------------------------------------
-World.CreateOptionsButton({
+WorldTab:CreateSection("Coins")
+UI.Toggle(WorldTab, WorldPage, {
 	Name = "Auto Farm Coins",
+	Module = true,
 	Function = function(v)
 		S.AutoFarm = v
 		if v then task.spawn(autoFarmLoop) end
 	end,
-}).CreateSlider({ Name = "Tween Speed", Min = 0.1, Max = 2, Default = 0.35, Decimals = 2, Suffix = "s", Function = function(v) S.FarmSpeed = v end })
-World.CreateOptionsButton({
+})
+UI.Slider(WorldTab, WorldPage, {
+	Name = "Tween Speed", Key = "Auto Farm Coins_Tween Speed",
+	Min = 0.1, Max = 2, Default = 0.35, Decimals = 2, Suffix = "s",
+	Function = function(v) S.FarmSpeed = v end,
+})
+UI.Toggle(WorldTab, WorldPage, {
 	Name = "Auto Collect",
+	Module = true,
 	Function = function(v)
 		S.AutoCollect = v
 		if v then task.spawn(autoCollectLoop) end
 	end,
 })
-World.CreateButton({ Name = "Collect Coins Now", Function = function()
-	for _, coin in ipairs(coins()) do
-		local _, root = getChar()
-		if root then root.CFrame = coin.CFrame end
-		task.wait(0.05)
-	end
-end })
-
----------------------------------------------------------------------
--- UNLOAD
----------------------------------------------------------------------
-local function unloadAll()
-	S.LoopFling = false
-	stopLoopFling()
-	stopFly()
-	stopClickFling()
-	clearESP()
-	setXRay(false)
-	setFullbright(false)
-	setCrosshair(false)
-	setFOVCircle(false)
-	if FlingSession then endFling(FlingSession, true) end
-	if TouchConn then TouchConn:Disconnect() TouchConn = nil end
-	if AimConn then AimConn:Disconnect() AimConn = nil end
-	if NoclipConn then NoclipConn:Disconnect() NoclipConn = nil end
-	if SpectateConn then SpectateConn:Disconnect() SpectateConn = nil end
-	pcall(UI.DisconnectKeybind)
-	if S.Invisible then pcall(disableInvis) end
-	if LP.Character then
-		for _, p in pairs(LP.Character:GetDescendants()) do
-			if p:IsA("BasePart") then p.CanCollide = true end
+UI.Button(WorldTab, WorldPage, {
+	Name = "Collect Coins Now",
+	Function = function()
+		for _, coin in ipairs(coins()) do
+			local _, root = getChar()
+			if root then root.CFrame = coin.CFrame end
+			task.wait(0.05)
 		end
-	end
-	if UI.NotifGui then UI.NotifGui:Destroy() end
-	UI.MainGui:Destroy()
-	ESPFolder:Destroy()
-	getgenv().MM2SentinelLoaded = nil
-	getgenv().MM2Sentinel = nil
-	getgenv().MM2SentinelUI = nil
-end
-
-getgenv().MM2Sentinel = { Unload = unloadAll }
+	end,
+})
 
 ---------------------------------------------------------------------
 -- SETTINGS UI
 ---------------------------------------------------------------------
-Settings.CreateColorSlider("Accent", function(color) end)
-Settings.CreateDropdown({
+SettingsTab:CreateSection("Appearance")
+SettingsTab:CreateColorPicker({
+	Name = "Accent",
+	Color = UI.Accent,
+	Callback = function(color) UI.ApplyAccent(color) end,
+})
+
+SettingsTab:CreateSection("Input")
+local KeyHint = SettingsTab:CreateParagraph({
+	Title = "Menu Key",
+	Content = UI.KeyLabel() .. " toggles the menu.",
+})
+UI.RefreshKeyHint = function()
+	pcall(function()
+		KeyHint:Set({ Title = "Menu Key", Content = UI.KeyLabel() .. " toggles the menu." })
+	end)
+end
+UI.Dropdown(SettingsTab, SettingsPage, {
 	Name = "UI Keybind",
 	Options = { "RightControl", "LeftControl", "RightShift", "LeftShift", "Insert", "Home", "Delete", "P", "K", "J", "F2" },
 	Default = "RightControl",
@@ -2859,28 +2028,65 @@ Settings.CreateDropdown({
 		notify("Settings", "Menu key: " .. UI.KeyLabel())
 	end,
 })
-Settings.CreateButton({ Name = "Hide UI", Function = function() UI.SetGuiVisible(false) end })
-Settings.CreateToggle({ Name = "Notifications", Default = true, Function = function(v) UI.Notifications = v end })
-Settings.CreateToggle({ Name = "Toggle Notifications", Default = true, Function = function(v) UI.ToggleNotifications = v end })
-Settings.CreateToggle({ Name = "Tooltips", Default = true, Function = function(v) UI.Tooltips = v end })
-Settings.CreateButton({ Name = "Save Config", Function = function()
-	if makefolder and not isfolder("MM2Sentinel") then pcall(makefolder, "MM2Sentinel") end
-	UI.SaveSettings()
-	notify("Config", "Saved")
-end })
-Settings.CreateButton({ Name = "Load Config", Function = function()
-	UI.LoadSettings()
-	notify("Config", "Loaded")
-end })
-Settings.CreateButton({ Name = "Reset Character State", Function = function()
-	S.Noclip = false
-	stopFly()
-	restoreCharacter()
-	if S.Invisible then disableInvis() end
-	applySpeed()
-	notify("State", "Character reset")
-end })
-Settings.CreateButton({ Name = "Unload", Function = unloadAll })
+SettingsTab:CreateParagraph({
+	Title = "Note",
+	Content = "Rayfield's own Settings tab has a separate keybind. Leave it on Backquote so it doesn't double-toggle with the key above.",
+})
+UI.Button(SettingsTab, SettingsPage, {
+	Name = "Hide UI",
+	Function = function() UI.SetGuiVisible(false) end,
+})
+
+SettingsTab:CreateSection("Interface")
+UI.Toggle(SettingsTab, SettingsPage, {
+	Name = "Notifications", Default = true,
+	Function = function(v) UI.Notifications = v end,
+})
+UI.Toggle(SettingsTab, SettingsPage, {
+	Name = "Toggle Notifications", Default = true,
+	Function = function(v) UI.ToggleNotifications = v end,
+})
+UI.Toggle(SettingsTab, SettingsPage, {
+	Name = "Tooltips", Default = true,
+	Function = function(v) UI.Tooltips = v end,
+})
+
+SettingsTab:CreateSection("Config")
+UI.Button(SettingsTab, SettingsPage, {
+	Name = "Save Config",
+	Function = function()
+		if makefolder and not isfolder("MM2Sentinel") then pcall(makefolder, "MM2Sentinel") end
+		UI.SaveSettings()
+		notify("Config", "Saved")
+	end,
+})
+UI.Button(SettingsTab, SettingsPage, {
+	Name = "Load Config",
+	Function = function()
+		UI.LoadSettings()
+		notify("Config", "Loaded")
+	end,
+})
+UI.Button(SettingsTab, SettingsPage, {
+	Name = "Reset Character State",
+	Function = function()
+		S.Noclip = false
+		stopFly()
+		restoreCharacter()
+		if S.Invisible then disableInvis() end
+		applySpeed()
+		notify("State", "Character reset")
+	end,
+})
+
+SettingsTab:CreateSection("Script")
+UI.Button(SettingsTab, SettingsPage, {
+	Name = "Unload",
+	Function = function()
+		local old = getgenv().MM2Sentinel
+		if old and old.Unload then pcall(old.Unload) end
+	end,
+})
 
 ---------------------------------------------------------------------
 -- BACKGROUND LOOPS
@@ -2928,6 +2134,42 @@ task.spawn(function()
 end)
 
 pcall(UI.LoadSettings)
+
+---------------------------------------------------------------------
+-- UNLOAD
+---------------------------------------------------------------------
+local function unloadAll()
+	S.LoopFling = false
+	stopLoopFling()
+	stopFly()
+	stopClickFling()
+	clearESP()
+	setXRay(false)
+	setFullbright(false)
+	setCrosshair(false)
+	setFOVCircle(false)
+	if FlingSession then endFling(FlingSession, true) end
+	if TouchConn then TouchConn:Disconnect() TouchConn = nil end
+	if AimConn then AimConn:Disconnect() AimConn = nil end
+	if NoclipConn then NoclipConn:Disconnect() NoclipConn = nil end
+	if SpectateConn then SpectateConn:Disconnect() SpectateConn = nil end
+	pcall(UI.DisconnectKeybind)
+	if S.Invisible then pcall(disableInvis) end
+	if LP.Character then
+		for _, p in pairs(LP.Character:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide = true end
+		end
+	end
+	if UI.TooltipGui then UI.TooltipGui:Destroy() end
+	if UI.RestoreGui then UI.RestoreGui:Destroy() end
+	pcall(function() Rayfield:Destroy() end)
+	ESPFolder:Destroy()
+	getgenv().MM2SentinelLoaded = nil
+	getgenv().MM2Sentinel = nil
+	getgenv().MM2SentinelUI = nil
+end
+
+getgenv().MM2Sentinel = { Unload = unloadAll }
 
 getgenv().MM2SentinelLoaded = true
 notify("MM2 Sentinel", "Loaded. " .. UI.KeyLabel() .. " toggles the menu.")
