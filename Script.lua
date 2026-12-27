@@ -64,7 +64,7 @@ local UI = (function()
 		RightControl = "RCTRL", LeftControl = "LCTRL", RightShift = "RSHIFT",
 		LeftShift = "LSHIFT", Insert = "INSERT", Home = "HOME", Delete = "DEL",
 	}
-	local keyHeld, lastToggle, guiVisible = false, 0, true
+	local keyHeld, guiVisible = false, true
 	local keyConns = {}
 	local hintLabel
 
@@ -334,11 +334,11 @@ local UI = (function()
 			Parent = row,
 		})
 		local buttonapi = { Enabled = false }
-		buttonapi.ToggleButton = function(bool)
+		buttonapi.ToggleButton = function(bool, silent)
 			buttonapi.Enabled = bool
 			label.TextColor3 = bool and api.Accent or Color3.fromRGB(199, 199, 199)
 			row.BackgroundTransparency = bool and 0.55 or 0.3
-			if argstable.Function then
+			if not silent and argstable.Function then
 				task.spawn(argstable.Function, bool)
 			end
 		end
@@ -672,8 +672,7 @@ local UI = (function()
 		if argstable.Function then task.spawn(argstable.Function, current) end
 		return dropdownapi
 	end
-
-	api.CreateTextBox = function(argstable)
+    	api.CreateTextBox = function(argstable)
 		local row = make("Frame", {
 			Size = UDim2.new(1, -8, 0, 30),
 			Position = UDim2.fromOffset(4, 0),
@@ -704,6 +703,9 @@ local UI = (function()
 	end
 
 	-- window
+	api.CreateMainWindow = function()
+		return MainWindow
+	end
 	api.CreateWindow = function(argstable)
 		local frame = make("Frame", {
 			Name = argstable.Name,
@@ -767,7 +769,8 @@ local UI = (function()
 			frame.Visible = bool
 			local btn = api.Objects[argstable.Name]
 			if btn then
-				btn.ToggleButton(bool)
+				-- silent: the nav button's own callback calls back into SetVisible
+				btn.ToggleButton(bool, true)
 			end
 		end
 
@@ -980,6 +983,13 @@ local UI = (function()
 				})
 				make("UIListLayout", { Padding = UDim.new(0, 1) }, listFrame)
 				local dapi = {}
+				local function selectOption(opt)
+					current = opt
+					currentLabel.Text = tostring(opt)
+					listFrame.Visible = false
+					listFrame.Size = UDim2.new(1, 0, 0, 0)
+					if argstable2.Function then task.spawn(argstable2.Function, opt) end
+				end
 				local function rebuild(options)
 					for _, c in ipairs(listFrame:GetChildren()) do
 						if c:IsA("TextButton") then c:Destroy() end
@@ -998,10 +1008,7 @@ local UI = (function()
 							Parent = listFrame,
 						})
 						b.MouseButton1Click:Connect(function()
-							current = opt
-							currentLabel.Text = tostring(opt)
-							listFrame.Visible = false
-							if argstable2.Function then task.spawn(argstable2.Function, opt) end
+							selectOption(opt)
 						end)
 					end
 					listFrame.Size = UDim2.new(1, 0, 0, #options * 22)
@@ -1009,7 +1016,20 @@ local UI = (function()
 				row.MouseButton1Click:Connect(function() listFrame.Visible = not listFrame.Visible end)
 				dapi.Refresh = rebuild
 				dapi.GetValue = function() return current end
+				dapi.Select = selectOption
 				rebuild(argstable2.Options)
+				api.Registry[target.Name .. "_" .. argstable2.Name] = {
+					Type = "Dropdown",
+					Set = function(v)
+						for _, opt in ipairs(argstable2.Options or {}) do
+							if opt == v then
+								selectOption(opt)
+								return
+							end
+						end
+					end,
+					Get = function() return current end,
+				}
 				if argstable2.Function then task.spawn(argstable2.Function, current) end
 				return dapi
 			end
@@ -1120,6 +1140,10 @@ local UI = (function()
 			local container = panel(wrapper, 1)
 			container.Visible = false
 			local controls = buildControls(buttonapi, container, 0)
+			buttonapi.CreateToggle = controls.CreateToggle
+			buttonapi.CreateSlider = controls.CreateSlider
+			buttonapi.CreateDropdown = controls.CreateDropdown
+			buttonapi.CreateButton = controls.CreateButton
 
 			buttonapi.ToggleButton = function(bool, first)
 				buttonapi.Enabled = bool
@@ -1203,6 +1227,74 @@ local UI = (function()
 			return buildControls(windowapi, list, 0).CreateButton(argstable)
 		end
 
+		-- window-level accent picker (lives inside the window's scrolling list)
+		windowapi.CreateColorSlider = function(name, callback)
+			local row = make("Frame", {
+				Size = UDim2.new(1, -12, 0, 40),
+				Position = UDim2.fromOffset(12, 0),
+				BackgroundColor3 = Color3.fromRGB(31, 30, 31),
+				BackgroundTransparency = 0.45,
+				LayoutOrder = 0,
+				Parent = list,
+			})
+			round(row, 3)
+			make("TextLabel", {
+				Size = UDim2.new(1, -16, 0, 12),
+				Position = UDim2.fromOffset(8, 4),
+				BackgroundTransparency = 1,
+				Font = Enum.Font.Gotham,
+				TextSize = 10,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextColor3 = Color3.fromRGB(120, 120, 120),
+				Text = name,
+				Parent = row,
+			})
+			local swatch = make("Frame", {
+				Size = UDim2.new(1, -16, 0, 12),
+				Position = UDim2.fromOffset(8, 21),
+				BackgroundColor3 = api.Accent,
+				BorderSizePixel = 0,
+				Parent = row,
+			})
+			round(swatch, 3)
+			make("UIGradient", {
+				Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
+					ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 255, 0)),
+					ColorSequenceKeypoint.new(0.33, Color3.fromRGB(0, 255, 0)),
+					ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 255, 255)),
+					ColorSequenceKeypoint.new(0.66, Color3.fromRGB(0, 0, 255)),
+					ColorSequenceKeypoint.new(0.83, Color3.fromRGB(255, 0, 255)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 0)),
+				}),
+			}, swatch)
+			local dragging = false
+			local function apply(x)
+				local rel = math.clamp((x - swatch.AbsolutePosition.X) / swatch.AbsoluteSize.X, 0, 1)
+				local color = Color3.fromHSV(rel, 0.9, 1)
+				api.Accent = color
+				swatch.BackgroundColor3 = color
+				api.UpdateTheme()
+				if callback then task.spawn(callback, color) end
+			end
+			swatch.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					dragging = true
+					apply(input.Position.X)
+				end
+			end)
+			UIS.InputChanged:Connect(function(input)
+				if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+					apply(input.Position.X)
+				end
+			end)
+			UIS.InputEnded:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+			end)
+			attachTooltip(row, "Drag to change the accent colour.")
+			return { SetValue = function() end }
+		end
+
 		api.Windows[argstable.Name] = windowapi
 		return windowapi
 	end
@@ -1230,8 +1322,7 @@ local UI = (function()
 			pcall(writefile, "MM2Sentinel/config.json", encoded)
 		end
 	end
-
-	api.LoadSettings = function()
+    	api.LoadSettings = function()
 		if not (isfile and readfile) then return end
 		if not isfile("MM2Sentinel/config.json") then return end
 		local ok, decoded = pcall(function()
@@ -1253,6 +1344,8 @@ local UI = (function()
 	--      processed (gameProcessedEvent = true) -- why the old build looked dead.
 	--   2) RenderStepped polling as a fallback for executors that never deliver
 	--      modifier keys, with a latch reset so a held key can't wedge the toggle.
+	-- keyHeld is the latch: whichever path sees the press first wins and the
+	-- other one returns early. No time-based debounce, so fast double-taps work.
 	local Restore = make("TextButton", {
 		Name = "Restore",
 		Size = UDim2.fromOffset(22, 22),
@@ -1282,9 +1375,6 @@ local UI = (function()
 	api.GetGuiVisible = function() return guiVisible end
 
 	api.ToggleGui = function()
-		local now = os.clock()
-		if now - lastToggle < 0.12 then return end
-		lastToggle = now
 		setGuiVisible(not guiVisible)
 	end
 
@@ -1295,6 +1385,7 @@ local UI = (function()
 	table.insert(keyConns, UIS.InputBegan:Connect(function(input, processed)
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 		if input.KeyCode ~= api.GuiKey then return end
+		if keyHeld then return end -- the poll already handled this press
 		if UIS:GetFocusedTextBox() then return end
 		keyHeld = true
 		api.ToggleGui()
@@ -1906,7 +1997,7 @@ local function fireGunAt(position)
 			break
 		end
 	end
-	if remote then
+    	if remote then
 		pcall(function() remote:FireServer(position) end)
 	end
 	pcall(function() gun:Activate() end)
@@ -2839,4 +2930,4 @@ end)
 pcall(UI.LoadSettings)
 
 getgenv().MM2SentinelLoaded = true
-notify("MM2 Sentinel", "Loaded. RCTRL toggles the menu.")
+notify("MM2 Sentinel", "Loaded. " .. UI.KeyLabel() .. " toggles the menu.")
