@@ -1,14 +1,13 @@
 --[[
 	════════════════════════════════════════════════════════════
-	  A DUSTY TRIP — UTILITY SUITE · RAYFIELD EDITION (v3)
-	  Fly · Kill Aura · Item Bringer · Spawner · ESP · CONSOLE
+	  A DUSTY TRIP — UTILITY SUITE · RAYFIELD EDITION (v6)
+	  Fly · Kill Aura · Item Bringer · Spawner · ESP · Console
 	────────────────────────────────────────────────────────────
-	  NEW IN v3
-	  · Console tab: live error/warning capture, log buffer,
-	    copy + clear, environment snapshot, remote dump.
-	  · Every risky call is wrapped so a failure logs a traceback
-	    instead of dying silently.
-	  · Spawner reports which remote it picked and why it failed.
+	  NEW IN v6
+	  · Aura fires the damage remote with no gun equipped.
+	  · Interface shadow repair: missing Main.Shadow / template
+	    Shadow nodes are injected before CreateWindow, fixing
+	    "Shadow is not a valid member of Frame 'Main'".
 	════════════════════════════════════════════════════════════
 ]]
 
@@ -27,7 +26,10 @@ local LogService    = game:GetService("LogService")
 -------------------------------------------------------------------------
 local CFG = {
 	Fly = { Speed = 10000, MaxSpeed = 10000, Boost = 2.5, Noclip = true },
-	KillAura = { Radius = 45, Rate = 0.15, Mode = "Remote", RemoteName = "Hit", Damage = 25 },
+	KillAura = {
+		Radius = 45, Rate = 0.15, Mode = "Remote", RemoteName = "Hit", Damage = 25,
+		IgnoreRadius = false, SkipPlayers = true, UseEquippedGun = true,
+	},
 	Bringer = {
 		Radius = 3500, Rate = 0.45, UsePrompts = true, TeleportFallback = true,
 		Highlights = true, PerCycle = 25,
@@ -68,13 +70,38 @@ local LOG = {
 	lines = {}, errCount = 0, warnCount = 0,
 	captureScript = CFG.Log.CaptureScript,
 	captureOutput = CFG.Log.CaptureOutput,
+	ignoreNoise = true,
 }
 local logHooks = {}
+
+-- Known-benign chatter that would otherwise bury real errors.
+local LOG_IGNORE = {
+	"Unable to find '.-' in the save file",
+	"Rayfield | ",
+	"Lucide Icons: Failed to find icon",
+}
+
+local lastErr, lastErrAt = nil, 0
 
 local function log(level, msg)
 	local ok = pcall(function()
 		level = tostring(level or "INFO")
 		msg = tostring(msg)
+
+		if LOG.ignoreNoise then
+			for _, pat in ipairs(LOG_IGNORE) do
+				if msg:find(pat) then return end
+			end
+		end
+
+		-- the same error arrives twice: once raw, once with a traceback
+		local now = os.clock()
+		if level == "ERR" and msg == lastErr and (now - lastErrAt) < 1 then
+			lastErrAt = now
+			return
+		end
+		if level == "ERR" then lastErr, lastErrAt = msg, now end
+
 		local stamp = os.date("%H:%M:%S")
 		table.insert(LOG.lines, string.format("[%s] %-4s %s", stamp, level, msg))
 		while #LOG.lines > CFG.Log.Max do table.remove(LOG.lines, 1) end
@@ -83,6 +110,20 @@ local function log(level, msg)
 		for _, cb in ipairs(logHooks) do pcall(cb) end
 	end)
 	return ok
+end
+
+-- works for RemoteEvent and RemoteFunction without leaking varargs
+local function callRemote(rem, ...)
+	local args = table.pack(...)
+	local n = args.n
+	if rem:IsA("RemoteFunction") then
+		return (pcall(function()
+			return rem:InvokeServer(table.unpack(args, 1, n))
+		end))
+	end
+	return (pcall(function()
+		rem:FireServer(table.unpack(args, 1, n))
+	end))
 end
 
 local function shortTrace()
@@ -218,6 +259,39 @@ end
 -------------------------------------------------------------------------
 -- KILL AURA
 -------------------------------------------------------------------------
+-- The game's real damage path: Network.GunFramework_RequestDamage(gun, target)
+local Network = RS:FindFirstChild("Network")
+local DamageRemote
+if Network then
+	local ok, r = pcall(function() return Network:WaitForChild("GunFramework_RequestDamage", 10) end)
+	DamageRemote = ok and r or nil
+end
+if DamageRemote then
+	log("INFO", "damage remote: " .. DamageRemote:GetFullName())
+else
+	log("WARN", "Network.GunFramework_RequestDamage not found — aura will fall back")
+end
+
+local function getGun()
+	if CFG.KillAura.UseEquippedGun then
+		local c = getChar()
+		if c then
+			for _, d in ipairs(c:GetChildren()) do
+				if d:IsA("Tool") then return d end
+			end
+		end
+	end
+	local w = workspace:FindFirstChild("Pistol")
+	if w then return w end
+	local c = getChar()
+	if c then
+		for _, d in ipairs(c:GetChildren()) do
+			if d:IsA("Tool") then return d end
+		end
+	end
+	return nil
+end
+
 local function findRemote()
 	local r = RS:FindFirstChild(CFG.KillAura.RemoteName, true)
 	if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return r end
@@ -235,18 +309,23 @@ local function targetsInRadius(radius)
 	local out = {}
 	local hrp = getHRP(); if not hrp then return out end
 	local me = getChar()
+	local limit = CFG.KillAura.IgnoreRadius and math.huge or radius
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if d:IsA("Model") and d ~= me then
 			local h = d:FindFirstChildOfClass("Humanoid")
 			local root = d.PrimaryPart or d:FindFirstChild("HumanoidRootPart")
-			if h and root and h.Health > 0 and not Players:GetPlayerFromCharacter(d)
-			and (root.Position - hrp.Position).Magnitude <= radius then
+			local isPlayer = Players:GetPlayerFromCharacter(d) ~= nil
+			if h and root and h.Health > 0
+			and (not isPlayer or not CFG.KillAura.SkipPlayers)
+			and (root.Position - hrp.Position).Magnitude <= limit then
 				table.insert(out, { model = d, humanoid = h, root = root })
 			end
 		end
 	end
 	return out
 end
+
+local warnedNoGun = false
 
 local function attackTarget(t)
 	local mode = CFG.KillAura.Mode
@@ -259,16 +338,21 @@ local function attackTarget(t)
 			pcall(function() tool:Activate() end)
 		end
 	elseif mode == "Remote" then
-		local rem = findRemote()
-		if rem then
-			if rem:IsA("RemoteFunction") then
-				pcall(function() rem:InvokeServer(t.model) end)
+		local gun = getGun()
+		if DamageRemote then
+			if gun then
+				if callRemote(DamageRemote, gun, t.model) then return end
 			else
-				pcall(function() rem:FireServer(t.model) end)
+				if not warnedNoGun then
+					warnedNoGun = true
+					log("WARN", "aura: no gun equipped, firing the damage remote without one")
+				end
+				if callRemote(DamageRemote, t.model) then return end
 			end
-		else
-			pcall(function() t.humanoid:TakeDamage(CFG.KillAura.Damage) end)
 		end
+		local rem = findRemote()
+		if rem and callRemote(rem, t.model) then return end
+		pcall(function() t.humanoid:TakeDamage(CFG.KillAura.Damage) end)
 	else
 		pcall(function() t.humanoid.Health = math.max(0, t.humanoid.Health - CFG.KillAura.Damage) end)
 	end
@@ -279,6 +363,7 @@ local function setKillAura(on)
 	if on == auraRunning then return end
 	auraRunning = on
 	if not on then return end
+	warnedNoGun = false
 	track(task.spawn(function()
 		while auraRunning do
 			safe("aura cycle", function()
@@ -569,15 +654,6 @@ local function pickSpawnRemote()
 	end
 end
 
-local function callRemote(rem, ...)
-	if rem:IsA("RemoteFunction") then
-		local ok = pcall(function() rem:InvokeServer(...) end)
-		return ok
-	end
-	local ok = pcall(function() rem:FireServer(...) end)
-	return ok
-end
-
 local function spawnThroughServer(name, count)
 	local rem = pickSpawnRemote()
 	if not rem then
@@ -693,6 +769,103 @@ local unload
 
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
+-------------------------------------------------------------------------
+-- INTERFACE REPAIR
+-- Some interface builds ship without the Shadow nodes Rayfield's own code
+-- assumes. Main.Shadow is a frame holding an ImageLabel named "Image";
+-- everywhere else Shadow is a bare ImageLabel.
+-------------------------------------------------------------------------
+local function findInterface()
+	local roots = {}
+	if gethui then pcall(function() table.insert(roots, gethui()) end) end
+	pcall(function() table.insert(roots, game:GetService("CoreGui")) end)
+	for _, root in ipairs(roots) do
+		local ok, found = pcall(function()
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("ScreenGui") and d.Name == "Rayfield" and d:FindFirstChild("Main") then
+					return d
+				end
+			end
+		end)
+		if ok and found then return found end
+	end
+	return nil
+end
+
+local function newShadowImage()
+	local img = Instance.new("ImageLabel")
+	img.Name = "Image"
+	img.BackgroundTransparency = 1
+	img.ImageTransparency = 1
+	img.ImageColor3 = Color3.fromRGB(20, 20, 20)
+	img.Image = "rbxassetid://5587865193"
+	img.ScaleType = Enum.ScaleType.Slice
+	img.SliceCenter = Rect.new(20, 20, 180, 180)
+	img.Size = UDim2.new(1, 0, 1, 0)
+	img.ZIndex = 0
+	return img
+end
+
+local repaired = 0
+
+local function ensureShadowFrame(parent)
+	if not parent then return end
+	local shadow = parent:FindFirstChild("Shadow")
+	if not shadow then
+		shadow = Instance.new("Frame")
+		shadow.Name = "Shadow"
+		shadow.BackgroundTransparency = 1
+		shadow.Size = UDim2.new(1, 40, 1, 40)
+		shadow.Position = UDim2.new(0, -20, 0, -20)
+		shadow.ZIndex = 0
+		shadow.Parent = parent
+		repaired += 1
+	end
+	if not shadow:FindFirstChild("Image") then
+		newShadowImage().Parent = shadow
+		repaired += 1
+	end
+end
+
+local function ensureShadowImage(parent)
+	if not parent then return end
+	if parent:FindFirstChild("Shadow") then return end
+	local img = newShadowImage()
+	img.Name = "Shadow"
+	img.Size = UDim2.new(1, 40, 1, 40)
+	img.Position = UDim2.new(0, -20, 0, -20)
+	img.Parent = parent
+	repaired += 1
+end
+
+do
+	local gui = findInterface()
+	if gui then
+		local main = gui:FindFirstChild("Main")
+		ensureShadowFrame(main)
+		if main then
+			ensureShadowImage(main:FindFirstChild("Search"))
+			local elements = main:FindFirstChild("Elements")
+			local template = elements and elements:FindFirstChild("Template")
+			if template then
+				local toggle = template:FindFirstChild("Toggle")
+				if toggle then ensureShadowImage(toggle:FindFirstChild("Switch")) end
+				local slider = template:FindFirstChild("Slider")
+				if slider then ensureShadowImage(slider:FindFirstChild("Main")) end
+			end
+		end
+		local notes = gui:FindFirstChild("Notifications")
+		if notes then ensureShadowImage(notes:FindFirstChild("Template")) end
+		if repaired > 0 then
+			log("WARN", "interface repair: added " .. repaired .. " missing shadow node(s)")
+		else
+			log("INFO", "interface check: shadow nodes intact")
+		end
+	else
+		log("WARN", "interface repair: Rayfield GUI not found, skipping")
+	end
+end
+
 local Window = Rayfield:CreateWindow({
 	Name = "Dusty Suite",
 	Icon = "wrench",
@@ -711,27 +884,25 @@ local function notify(title, content, dur)
 			Title = title,
 			Content = content,
 			Duration = dur or 5,
-			Image = "rbxassetid://4483345998",
+			Image = "info",
 		})
 	end)
 end
 
-local flyOn, auraOn, bringOn = false, false, false
+-- forward-declared so the sync helpers can reach the switches
+local flyToggle, auraToggle, bringToggle
 
 local function syncFly(v)
-	flyOn = v
 	if flyToggle then pcall(function() flyToggle:Set(v) end) end
-	setFly(v)
+	safe("fly", setFly, v)
 end
 local function syncAura(v)
-	auraOn = v
 	if auraToggle then pcall(function() auraToggle:Set(v) end) end
-	setKillAura(v)
+	safe("aura", setKillAura, v)
 end
 local function syncBring(v)
-	bringOn = v
 	if bringToggle then pcall(function() bringToggle:Set(v) end) end
-	setBringer(v)
+	safe("bringer", setBringer, v)
 end
 
 ------------------------------------------------ CONSOLE TAB
@@ -803,6 +974,13 @@ ConsoleTab:CreateToggle({
 	Callback = function(v) LOG.captureOutput = v end,
 })
 
+ConsoleTab:CreateToggle({
+	Name = "Hide known-benign warnings",
+	CurrentValue = true,
+	Flag = "logIgnore",
+	Callback = function(v) LOG.ignoreNoise = v end,
+})
+
 ConsoleTab:CreateSection("Inspection")
 
 ConsoleTab:CreateButton({
@@ -815,6 +993,8 @@ ConsoleTab:CreateButton({
 			log("INFO", "character=" .. tostring(getChar() ~= nil) .. " hrp=" .. tostring(getHRP() ~= nil))
 			local rem = pickSpawnRemote()
 			log("INFO", "spawn remote=" .. (rem and rem:GetFullName() or "none"))
+			log("INFO", "damage remote=" .. (DamageRemote and DamageRemote:GetFullName() or "none"))
+			log("INFO", "equipped gun=" .. tostring(getGun() ~= nil))
 			log("INFO", "templates=" .. tostring(#templateNames(1000)))
 		end)
 	end,
@@ -843,19 +1023,11 @@ ConsoleTab:CreateButton({
 local MoveTab = Window:CreateTab("Movement", "move")
 MoveTab:CreateSection("Flight")
 
-local flyToggle = MoveTab:CreateToggle({
+flyToggle = MoveTab:CreateToggle({
 	Name = "Fly",
 	CurrentValue = false,
 	Flag = "fly",
-	Callback = function(v) flyOn = v; safe("fly", setFly, v) end,
-})
-
-MoveTab:CreateKeybind({
-	Name = "Fly keybind",
-	CurrentKeybind = "F",
-	HoldToInteract = false,
-	Flag = "flyKey",
-	Callback = function() safe("fly key", syncFly, not flyOn) end,
+	Callback = function(v) safe("fly", setFly, v) end,
 })
 
 MoveTab:CreateSlider({
@@ -918,19 +1090,32 @@ MoveTab:CreateButton({
 local CombatTab = Window:CreateTab("Combat", "swords")
 CombatTab:CreateSection("Kill Aura")
 
-local auraToggle = CombatTab:CreateToggle({
+auraToggle = CombatTab:CreateToggle({
 	Name = "Kill Aura",
 	CurrentValue = false,
 	Flag = "aura",
-	Callback = function(v) auraOn = v; safe("aura", setKillAura, v) end,
+	Callback = function(v) safe("aura", setKillAura, v) end,
 })
 
-CombatTab:CreateKeybind({
-	Name = "Aura keybind",
-	CurrentKeybind = "K",
-	HoldToInteract = false,
-	Flag = "auraKey",
-	Callback = function() safe("aura key", syncAura, not auraOn) end,
+CombatTab:CreateToggle({
+	Name = "Hit the whole map (ignore radius)",
+	CurrentValue = false,
+	Flag = "auraAll",
+	Callback = function(v) CFG.KillAura.IgnoreRadius = v end,
+})
+
+CombatTab:CreateToggle({
+	Name = "Skip other players",
+	CurrentValue = true,
+	Flag = "auraSkipPlayers",
+	Callback = function(v) CFG.KillAura.SkipPlayers = v end,
+})
+
+CombatTab:CreateToggle({
+	Name = "Use equipped gun if there is one",
+	CurrentValue = true,
+	Flag = "auraGun",
+	Callback = function(v) CFG.KillAura.UseEquippedGun = v end,
 })
 
 CombatTab:CreateSlider({
@@ -965,7 +1150,7 @@ CombatTab:CreateDropdown({
 })
 
 CombatTab:CreateInput({
-	Name = "Remote name",
+	Name = "Fallback remote name",
 	CurrentValue = "Hit",
 	PlaceholderText = "RemoteEvent name",
 	RemoveTextAfterFocusLost = false,
@@ -986,19 +1171,11 @@ CombatTab:CreateSlider({
 local ItemTab = Window:CreateTab("Items", "package")
 ItemTab:CreateSection("Bringer")
 
-local bringToggle = ItemTab:CreateToggle({
+bringToggle = ItemTab:CreateToggle({
 	Name = "Bring matching items",
 	CurrentValue = false,
 	Flag = "bring",
-	Callback = function(v) bringOn = v; safe("bringer", setBringer, v) end,
-})
-
-ItemTab:CreateKeybind({
-	Name = "Bringer keybind",
-	CurrentKeybind = "B",
-	HoldToInteract = false,
-	Flag = "bringKey",
-	Callback = function() safe("bringer key", syncBring, not bringOn) end,
+	Callback = function(v) safe("bringer", setBringer, v) end,
 })
 
 ItemTab:CreateSlider({
@@ -1195,7 +1372,12 @@ SettingsTab:CreateSection("Info")
 
 SettingsTab:CreateParagraph({
 	Title = "Fly controls",
-	Content = "WASD relative to camera · SPACE up · LCTRL down · LSHIFT boost. Hard-capped at 10,000 studs/s.",
+	Content = "WASD relative to camera · SPACE up · LCTRL down · LSHIFT boost. Speed is hard-capped at 10,000 studs/s.",
+})
+
+SettingsTab:CreateParagraph({
+	Title = "Toggles",
+	Content = "Fly, Kill Aura and Bringer are switches in their own tabs. syncFly / syncAura / syncBring are exposed on the suite table if you want to bind keys yourself.",
 })
 
 SettingsTab:CreateParagraph({
@@ -1224,7 +1406,10 @@ unload = function()
 	_G.__DUSTY_SUITE = nil
 end
 
-_G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo, fill = fillItem, log = log }
+_G.__DUSTY_SUITE = {
+	cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo, fill = fillItem, log = log,
+	setFly = syncFly, setAura = syncAura, setBringer = syncBring,
+}
 
 log("INFO", "suite loaded")
-notify("Dusty Suite", "Loaded. RightShift hides UI · F fly · K aura · B bringer", 7)
+notify("Dusty Suite", "Loaded. RightShift hides the UI · toggles in each tab", 7)
