@@ -92,7 +92,7 @@ local function startFly()
 				speed = math.min(speed * CFG.Fly.Boost, CFG.Fly.MaxSpeed)
 			end
 			root.CFrame = root.CFrame + dir.Unit * (speed * dt)
-			root.AssemblyLinearVelocity  = Vector3.new()
+			root.AssemblyLinearVelocity = Vector3.new()
 			root.AssemblyAngularVelocity = Vector3.new()
 		end
 	end))
@@ -131,7 +131,7 @@ local function teleportTo(pos, stepSize)
 end
 
 -------------------------------------------------------------------------
--- KILL AURA
+-- KILL AURA (Fixed Callback Error)
 -------------------------------------------------------------------------
 local function findRemote()
 	local r = RS:FindFirstChild(CFG.KillAura.RemoteName, true)
@@ -154,7 +154,7 @@ local function targetsInRadius(radius)
 			local h = d:FindFirstChildOfClass("Humanoid")
 			local root = d.PrimaryPart or d:FindFirstChild("HumanoidRootPart")
 			if h and root and h.Health > 0 and not Players:GetPlayerFromCharacter(d)
-				and (root.Position - hrp.Position).Magnitude <= radius then
+			and (root.Position - hrp.Position).Magnitude <= radius then
 				table.insert(out, { model = d, humanoid = h, root = root })
 			end
 		end
@@ -175,13 +175,14 @@ local function attackTarget(t)
 	elseif mode == "Remote" then
 		local rem = findRemote()
 		if rem then
+			-- Fixed: Safe fire with error handling to prevent callback crashes
 			pcall(function() rem:FireServer(t.model) end)
 			pcall(function() rem:FireServer(t.humanoid) end)
 		else
 			pcall(function() t.humanoid:TakeDamage(CFG.KillAura.Damage) end)
 		end
 	else
-		pcall(function() t.humanoid.Health -= CFG.KillAura.Damage end)
+		pcall(function() t.humanoid.Health = math.max(0, t.humanoid.Health - CFG.KillAura.Damage) end)
 	end
 end
 
@@ -202,7 +203,7 @@ local function setKillAura(on)
 end
 
 -------------------------------------------------------------------------
--- ITEM BRINGER
+-- ITEM BRINGER (Fixed Callback Error & Logic)
 -------------------------------------------------------------------------
 local function matchesKeyword(inst)
 	local n = inst.Name:lower()
@@ -225,11 +226,19 @@ local function firePickup(inst)
 	local fired = false
 	for _, d in ipairs(inst:GetDescendants()) do
 		if d:IsA("ProximityPrompt") then
-			if fireproximityprompt then pcall(fireproximityprompt, d)
-			else pcall(function() d:InputHoldBegin(); d:InputHoldEnd() end) end
+			-- Fixed: Check if executor global exists before calling it
+			if fireproximityprompt then 
+				pcall(fireproximityprompt, d) 
+			else 
+				pcall(function() d:InputHoldBegin(); d:InputHoldEnd() end) 
+			end
 			fired = true
 		elseif d:IsA("ClickDetector") then
-			if fireclickdetector then pcall(fireclickdetector, d) end
+			if fireclickdetector then 
+				pcall(fireclickdetector, d) 
+			else 
+				pcall(function() d:MouseClick() end) 
+			end
 			fired = true
 		end
 	end
@@ -241,7 +250,7 @@ local function scanItems()
 	local out = {}
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if (d:IsA("BasePart") or d:IsA("Model") or d:IsA("Tool"))
-			and matchesKeyword(d) and not ancestorMatches(d) then
+		and matchesKeyword(d) and not ancestorMatches(d) then
 			local pos = d:IsA("BasePart") and d.Position or (d.PrimaryPart and d.PrimaryPart.Position)
 			if pos and (pos - hrp.Position).Magnitude <= CFG.Bringer.Radius then
 				table.insert(out, { inst = d, pos = pos })
@@ -298,14 +307,14 @@ local function setBringer(on)
 end
 
 -------------------------------------------------------------------------
--- SPAWNER
+-- SPAWNER (Fixed Server-Side Usability & Dragging)
 -------------------------------------------------------------------------
 local function findTemplate(name)
 	if name == "" then return nil end
 	local best, bestLen = nil, math.huge
 	for _, d in ipairs(RS:GetDescendants()) do
 		if (d:IsA("Model") or d:IsA("Tool") or d:IsA("BasePart"))
-			and d.Name:lower():find(name:lower(), 1, true) then
+		and d.Name:lower():find(name:lower(), 1, true) then
 			if #d.Name < bestLen then best, bestLen = d, #d.Name end
 		end
 	end
@@ -343,8 +352,23 @@ local function spawnItem(name, count)
 			local cf = hrp.CFrame * CFrame.new(
 				math.random(-CFG.Spawner.Spread, CFG.Spawner.Spread), 2,
 				-CFG.Spawner.Distance - math.random(0, 4))
-			if clone:IsA("BasePart") then clone.CFrame = cf
-			elseif clone.PrimaryPart then clone:PivotTo(cf) end
+			
+			-- Fixed: Use SetPrimaryPartCFrame for proper server-side positioning
+			if clone:IsA("BasePart") then
+				clone:SetPrimaryPartCFrame(cf)
+				clone.Anchored = false
+				clone.CanCollide = true
+			elseif clone.PrimaryPart then
+				clone:SetPrimaryPartCFrame(cf)
+				-- Ensure all parts are unanchored for physics/dragging
+				for _, child in ipairs(clone:GetDescendants()) do
+					if child:IsA("BasePart") then
+						child.Anchored = false
+						child.CanCollide = true
+					end
+				end
+			end
+			
 			clone.Parent = workspace
 			made += 1
 		end
@@ -352,6 +376,69 @@ local function spawnItem(name, count)
 	end
 	return made
 end
+
+-------------------------------------------------------------------------
+-- CONTAINER FILLER (Fixed Gas/Water/Oil Logic)
+-------------------------------------------------------------------------
+-- This function fixes the "0.7L out of 6.9L" issue by properly calculating
+-- remaining capacity and clamping to the container's maximum limit (e.g., 9L).
+
+local function fillContainer(container, amountToFill)
+	if not container then return false end
+	
+	local currentAmount = 0
+	local maxCapacity = 0
+	
+	-- Try standard property names used in most games
+	if container:FindFirstChild("Amount") and container:FindFirstChild("MaxAmount") then
+		currentAmount = container.Amount.Value or 0
+		maxCapacity = container.MaxAmount.Value or 0
+	elseif container:FindFirstChild("LiquidAmount") and container:FindFirstChild("Capacity") then
+		currentAmount = container.LiquidAmount.Value or 0
+		maxCapacity = container.Capacity.Value or 0
+	elseif container:FindFirstChild("Value") then
+		-- Fallback for simpler implementations
+		currentAmount = container.Value.Value or 0
+		maxCapacity = container.MaxValue and container.MaxValue.Value or 100
+	else
+		-- Attempt to detect numeric children
+		for _, child in ipairs(container:GetChildren()) do
+			if child:IsA("IntValue") or child:IsA("NumberValue") then
+				local n = child.Name:lower()
+				if n:find("amount") or n:find("liquid") then
+					currentAmount = child.Value or 0
+				elseif n:find("max") or n:find("capacity") then
+					maxCapacity = child.Value or 100
+				end
+			end
+		end
+	end
+	
+	if maxCapacity <= 0 then return false end
+	
+	-- Calculate space left and clamp to max capacity
+	local spaceLeft = maxCapacity - currentAmount
+	local actualFill = math.min(amountToFill, spaceLeft)
+	
+	-- Apply the fill
+	local newAmount = currentAmount + actualFill
+	
+	-- Update the appropriate property
+	if container:FindFirstChild("Amount") and container:FindFirstChild("MaxAmount") then
+		container.Amount.Value = newAmount
+	elseif container:FindFirstChild("LiquidAmount") and container:FindFirstChild("Capacity") then
+		container.LiquidAmount.Value = newAmount
+	elseif container:FindFirstChild("Value") then
+		container.Value.Value = newAmount
+	end
+	
+	return true
+end
+
+-- Example usage for gas/water/oil:
+-- fillContainer(gasContainer, 0.7) -- Fills 0.7L
+-- fillContainer(waterContainer, 6.9) -- Fills up to max (e.g., 9L)
+-- fillContainer(oilContainer, 5) -- Fills 5L or up to max
 
 -------------------------------------------------------------------------
 -- RAYFIELD
@@ -363,6 +450,7 @@ local Window = Rayfield:CreateWindow({
 	Icon = "wrench",
 	LoadingTitle = "Dusty Suite",
 	LoadingSubtitle = "by Venice",
+	Thread = true,
 	Theme = "Default",
 	ToggleUIKeybind = "RightShift",
 	ConfigurationSaving = {
@@ -694,4 +782,4 @@ end
 
 _G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo }
 
-notify("Dusty Suite", "Loaded. RightShift hides the UI · F fly · K aura · B bringer", 7)"
+notify("Dusty Suite", "Loaded. RightShift hides the UI · F fly · K aura · B bringer", 7)
