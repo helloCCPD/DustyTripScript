@@ -1,15 +1,14 @@
 --[[
 	════════════════════════════════════════════════════════════
-	  A DUSTY TRIP — UTILITY SUITE · RAYFIELD EDITION (v2 FIXED)
-	  Fly · Kill Aura · Item Bringer · Spawner (server-aware) · ESP
+	  A DUSTY TRIP — UTILITY SUITE · RAYFIELD EDITION (v3)
+	  Fly · Kill Aura · Item Bringer · Spawner · ESP · CONSOLE
 	────────────────────────────────────────────────────────────
-	  FIXED IN THIS BUILD
-	  · unload() was declared after the button that called it.
-	  · Aura/Bringer loops stored threads and called :Disconnect on them.
-	  · Aura fired RemoteEvent methods at RemoteFunctions.
-	  · Notify used an invalid image id.
-	  · Spawner clones were client-only (undraggable, unpickable).
-	  · Nothing ever wrote container amounts -> 0.7L of 6.9L.
+	  NEW IN v3
+	  · Console tab: live error/warning capture, log buffer,
+	    copy + clear, environment snapshot, remote dump.
+	  · Every risky call is wrapped so a failure logs a traceback
+	    instead of dying silently.
+	  · Spawner reports which remote it picked and why it failed.
 	════════════════════════════════════════════════════════════
 ]]
 
@@ -20,6 +19,8 @@ local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
 local RS         = game:GetService("ReplicatedStorage")
 local LP         = Players.LocalPlayer
+local ScriptContext = game:GetService("ScriptContext")
+local LogService    = game:GetService("LogService")
 
 -------------------------------------------------------------------------
 -- CONFIG
@@ -42,9 +43,9 @@ local CFG = {
 		ServerSpawn = true, AnchorClones = true,
 		FillToMax = true, FillLiters = 0, RemoteName = "",
 	},
+	Log = { Max = 200, CaptureScript = true, CaptureOutput = false },
 }
 
--- Full capacities the game itself uses. Gas cans are 9 L.
 local FILL_CAP = { gas = 9, gasoline = 9, fuel = 9, petrol = 9 }
 
 local function getChar() return LP.Character end
@@ -59,6 +60,75 @@ end
 
 local connections = {}
 local function track(conn) table.insert(connections, conn); return conn end
+
+-------------------------------------------------------------------------
+-- LOG CORE (buffer only — the UI is wired up further down)
+-------------------------------------------------------------------------
+local LOG = {
+	lines = {}, errCount = 0, warnCount = 0,
+	captureScript = CFG.Log.CaptureScript,
+	captureOutput = CFG.Log.CaptureOutput,
+}
+local logHooks = {}
+
+local function log(level, msg)
+	local ok = pcall(function()
+		level = tostring(level or "INFO")
+		msg = tostring(msg)
+		local stamp = os.date("%H:%M:%S")
+		table.insert(LOG.lines, string.format("[%s] %-4s %s", stamp, level, msg))
+		while #LOG.lines > CFG.Log.Max do table.remove(LOG.lines, 1) end
+		if level == "ERR" then LOG.errCount += 1
+		elseif level == "WARN" then LOG.warnCount += 1 end
+		for _, cb in ipairs(logHooks) do pcall(cb) end
+	end)
+	return ok
+end
+
+local function shortTrace()
+	local ok, t = pcall(function() return debug.traceback("", 2) end)
+	if not ok or not t then return "" end
+	local out = {}
+	for line in t:gmatch("[^\n]+") do
+		if not line:find("shortTrace", 1, true) then
+			table.insert(out, (line:gsub("^%s+", "")))
+		end
+		if #out >= 3 then break end
+	end
+	return table.concat(out, " | ")
+end
+
+local function safe(label, fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		log("ERR", label .. " -> " .. tostring(err))
+		local t = shortTrace()
+		if t ~= "" then log("TRACE", t) end
+	end
+	return ok, err
+end
+
+track(ScriptContext.Error:Connect(function(message, _stack, scriptInst)
+	if not LOG.captureScript then return end
+	local src = "client"
+	if scriptInst then
+		pcall(function() src = scriptInst:GetFullName() end)
+	end
+	log("ERR", src .. ": " .. tostring(message))
+end))
+
+track(LogService.MessageOut:Connect(function(message, mtype)
+	local text = tostring(message)
+	if mtype == Enum.MessageType.MessageError then
+		local last = LOG.lines[#LOG.lines]
+		if last and last:find(text, 1, true) then return end
+		log("ERR", text)
+	elseif mtype == Enum.MessageType.MessageWarning then
+		log("WARN", text)
+	elseif LOG.captureOutput then
+		log("INFO", text)
+	end
+end))
 
 -------------------------------------------------------------------------
 -- NOCLIP
@@ -211,11 +281,13 @@ local function setKillAura(on)
 	if not on then return end
 	track(task.spawn(function()
 		while auraRunning do
-			for _, t in ipairs(targetsInRadius(CFG.KillAura.Radius)) do
-				if not auraRunning then break end
-				attackTarget(t)
-				task.wait(0.02)
-			end
+			safe("aura cycle", function()
+				for _, t in ipairs(targetsInRadius(CFG.KillAura.Radius)) do
+					if not auraRunning then break end
+					attackTarget(t)
+					task.wait(0.02)
+				end
+			end)
 			task.wait(CFG.KillAura.Rate)
 		end
 	end))
@@ -302,34 +374,36 @@ local function setBringer(on)
 	if not on then return end
 	track(task.spawn(function()
 		while bringRunning do
-			local hrp = getHRP()
-			local list = scanItems()
-			if hrp then
-				table.sort(list, function(a, b)
-					return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
-				end)
-			end
-			local n = 0
-			for _, entry in ipairs(list) do
-				if n >= CFG.Bringer.PerCycle or not bringRunning then break end
-				if CFG.Bringer.Highlights then espOn(entry.inst) end
-				local fired = CFG.Bringer.UsePrompts and firePickup(entry.inst)
-				if not fired and CFG.Bringer.TeleportFallback then
-					local r = getHRP()
-					if r and entry.inst:IsA("BasePart") and not entry.inst.Anchored then
-						entry.inst.CFrame = r.CFrame * CFrame.new(math.random(-5, 5), 3, math.random(-5, 5))
-					end
+			safe("bringer cycle", function()
+				local hrp = getHRP()
+				local list = scanItems()
+				if hrp then
+					table.sort(list, function(a, b)
+						return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+					end)
 				end
-				n += 1
-				task.wait(0.015)
-			end
+				local n = 0
+				for _, entry in ipairs(list) do
+					if n >= CFG.Bringer.PerCycle or not bringRunning then break end
+					if CFG.Bringer.Highlights then espOn(entry.inst) end
+					local fired = CFG.Bringer.UsePrompts and firePickup(entry.inst)
+					if not fired and CFG.Bringer.TeleportFallback then
+						local r = getHRP()
+						if r and entry.inst:IsA("BasePart") and not entry.inst.Anchored then
+							entry.inst.CFrame = r.CFrame * CFrame.new(math.random(-5, 5), 3, math.random(-5, 5))
+						end
+					end
+					n += 1
+					task.wait(0.015)
+				end
+			end)
 			task.wait(CFG.Bringer.Rate)
 		end
 	end))
 end
 
 -------------------------------------------------------------------------
--- CONTAINER SLOTS  (amount / capacity discovery)
+-- CONTAINER SLOTS (amount / capacity discovery)
 -------------------------------------------------------------------------
 local AMT_HINT = {
 	"amount","current","fuel","gas","water","oil","diesel","liquid",
@@ -399,10 +473,12 @@ local function updateLabels(root, amt, max)
 	end
 end
 
--- Fills every amount slot on `inst` to its own capacity (or the slider value).
 local function fillItem(inst, itemName)
 	local amtSlots, maxSlots = collectSlots(inst)
-	if #amtSlots == 0 then return false end
+	if #amtSlots == 0 then
+		log("WARN", "fill: no amount slot found on " .. inst:GetFullName())
+		return false
+	end
 
 	local override
 	local lowName = (itemName or inst.Name):lower()
@@ -410,6 +486,7 @@ local function fillItem(inst, itemName)
 		if lowName:find(k, 1, true) then override = v; break end
 	end
 
+	local touched = 0
 	for _, slot in ipairs(amtSlots) do
 		local paired
 		for _, m in ipairs(maxSlots) do
@@ -441,9 +518,11 @@ local function fillItem(inst, itemName)
 
 		slot.set(target)
 		pcall(updateLabels, inst, target, max)
+		touched += 1
+		log("INFO", string.format("fill: %s -> %.1f / %.1f", slot.base, target, max))
 	end
 
-	return true
+	return touched > 0
 end
 
 -------------------------------------------------------------------------
@@ -478,6 +557,7 @@ local function pickSpawnRemote()
 	if CFG.Spawner.RemoteName ~= "" then
 		local r = RS:FindFirstChild(CFG.Spawner.RemoteName, true)
 		if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return r end
+		log("WARN", "spawn: named remote '" .. CFG.Spawner.RemoteName .. "' not found, auto-detecting")
 	end
 	for _, d in ipairs(RS:GetDescendants()) do
 		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
@@ -500,7 +580,11 @@ end
 
 local function spawnThroughServer(name, count)
 	local rem = pickSpawnRemote()
-	if not rem then return 0, "no spawn remote" end
+	if not rem then
+		log("WARN", "spawn: no spawn remote in ReplicatedStorage")
+		return 0, "no spawn remote"
+	end
+	log("INFO", "spawn: using " .. rem.ClassName .. " " .. rem:GetFullName())
 
 	local before = {}
 	for _, d in ipairs(workspace:GetDescendants()) do before[d] = true end
@@ -510,7 +594,10 @@ local function spawnThroughServer(name, count)
 		if callRemote(rem, name) then fired += 1 end
 		task.wait(0.05)
 	end
-	if fired == 0 then return 0, "remote rejected" end
+	if fired == 0 then
+		log("ERR", "spawn: " .. rem.Name .. " rejected the call")
+		return 0, "remote rejected"
+	end
 
 	task.wait(0.6)
 
@@ -524,7 +611,11 @@ local function spawnThroughServer(name, count)
 		end
 	end
 
-	if made == 0 then return 0, "fired, but nothing appeared" end
+	if made == 0 then
+		log("WARN", "spawn: fired " .. fired .. "x but no new instance replicated")
+		return 0, "fired, but nothing appeared"
+	end
+	log("INFO", "spawn: server created " .. made .. "x " .. name)
 	return made
 end
 
@@ -566,9 +657,12 @@ local function spawnLocal(tmpl, name, count)
 			end
 
 			made += 1
+		else
+			log("ERR", "spawn: clone failed -> " .. tostring(clone))
 		end
 		task.wait(0.05)
 	end
+	if made > 0 then log("INFO", "spawn: cloned " .. made .. "x " .. name .. " locally") end
 	return made
 end
 
@@ -577,9 +671,12 @@ local function spawnItem(name, count)
 	if CFG.Spawner.ServerSpawn then
 		local made, err = spawnThroughServer(name, count)
 		if made > 0 then return made end
-		-- fall through to the local path
 		local tmpl = findTemplate(name)
-		if not tmpl then return 0, tostring(err) end
+		if not tmpl then
+			log("ERR", "spawn: no template matching '" .. name .. "'")
+			return 0, tostring(err)
+		end
+		log("WARN", "spawn: falling back to a client clone of " .. tmpl:GetFullName())
 		local localMade = spawnLocal(tmpl, name, count)
 		if localMade > 0 then return localMade end
 		return 0, tostring(err)
@@ -590,7 +687,7 @@ local function spawnItem(name, count)
 end
 
 -------------------------------------------------------------------------
--- UI (unload is forward-declared so the Settings button can call it)
+-- UI
 -------------------------------------------------------------------------
 local unload
 
@@ -637,6 +734,111 @@ local function syncBring(v)
 	setBringer(v)
 end
 
+------------------------------------------------ CONSOLE TAB
+local ConsoleTab = Window:CreateTab("Console", "terminal")
+ConsoleTab:CreateSection("Live log")
+
+local logPara = ConsoleTab:CreateParagraph({ Title = "Log", Content = "(nothing logged yet)" })
+
+local function renderLog()
+	local header = string.format("%d error(s) · %d warning(s) · %d buffered",
+		LOG.errCount, LOG.warnCount, #LOG.lines)
+	local start = math.max(1, #LOG.lines - 17)
+	local shown = {}
+	for i = start, #LOG.lines do table.insert(shown, LOG.lines[i]) end
+	if #shown == 0 then shown = { "(nothing logged yet)" } end
+	logPara:Set({ Title = header, Content = table.concat(shown, "\n") })
+end
+
+local renderQueued = false
+table.insert(logHooks, function()
+	if renderQueued then return end
+	renderQueued = true
+	task.delay(0.25, function()
+		renderQueued = false
+		pcall(renderLog)
+	end)
+end)
+
+ConsoleTab:CreateButton({
+	Name = "Copy log to clipboard",
+	Callback = function()
+		safe("copy log", function()
+			if not setclipboard then return log("WARN", "executor has no setclipboard") end
+			setclipboard(table.concat(LOG.lines, "\n"))
+			log("INFO", "log copied (" .. #LOG.lines .. " lines)")
+		end)
+	end,
+})
+
+ConsoleTab:CreateButton({
+	Name = "Clear log",
+	Callback = function()
+		LOG.lines, LOG.errCount, LOG.warnCount = {}, 0, 0
+		pcall(renderLog)
+	end,
+})
+
+ConsoleTab:CreateButton({
+	Name = "Throw a test error",
+	Callback = function()
+		safe("test error", function() error("test error from console") end)
+		notify("Console", "Test error logged.", 3)
+	end,
+})
+
+ConsoleTab:CreateSection("Capture")
+
+ConsoleTab:CreateToggle({
+	Name = "Capture client script errors",
+	CurrentValue = true,
+	Flag = "logScript",
+	Callback = function(v) LOG.captureScript = v end,
+})
+
+ConsoleTab:CreateToggle({
+	Name = "Capture print output",
+	CurrentValue = false,
+	Flag = "logOutput",
+	Callback = function(v) LOG.captureOutput = v end,
+})
+
+ConsoleTab:CreateSection("Inspection")
+
+ConsoleTab:CreateButton({
+	Name = "Log environment snapshot",
+	Callback = function()
+		safe("snapshot", function()
+			log("INFO", "executor: fireproximityprompt=" .. tostring(fireproximityprompt ~= nil)
+				.. " fireclickdetector=" .. tostring(fireclickdetector ~= nil)
+				.. " setclipboard=" .. tostring(setclipboard ~= nil))
+			log("INFO", "character=" .. tostring(getChar() ~= nil) .. " hrp=" .. tostring(getHRP() ~= nil))
+			local rem = pickSpawnRemote()
+			log("INFO", "spawn remote=" .. (rem and rem:GetFullName() or "none"))
+			log("INFO", "templates=" .. tostring(#templateNames(1000)))
+		end)
+	end,
+})
+
+ConsoleTab:CreateButton({
+	Name = "List spawn/item remotes",
+	Callback = function()
+		safe("remote dump", function()
+			local n = 0
+			for _, d in ipairs(RS:GetDescendants()) do
+				if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+					local low = d.Name:lower()
+					if low:find("spawn") or low:find("item") or low:find("give") or low:find("add") then
+						log("INFO", d.ClassName .. " " .. d:GetFullName())
+						n += 1
+					end
+				end
+			end
+			log(n > 0 and "INFO" or "WARN", "found " .. n .. " candidate remote(s)")
+		end)
+	end,
+})
+
 ------------------------------------------------ MOVEMENT TAB
 local MoveTab = Window:CreateTab("Movement", "move")
 MoveTab:CreateSection("Flight")
@@ -645,7 +847,7 @@ local flyToggle = MoveTab:CreateToggle({
 	Name = "Fly",
 	CurrentValue = false,
 	Flag = "fly",
-	Callback = function(v) flyOn = v; setFly(v) end,
+	Callback = function(v) flyOn = v; safe("fly", setFly, v) end,
 })
 
 MoveTab:CreateKeybind({
@@ -653,7 +855,7 @@ MoveTab:CreateKeybind({
 	CurrentKeybind = "F",
 	HoldToInteract = false,
 	Flag = "flyKey",
-	Callback = function() syncFly(not flyOn) end,
+	Callback = function() safe("fly key", syncFly, not flyOn) end,
 })
 
 MoveTab:CreateSlider({
@@ -690,21 +892,25 @@ MoveTab:CreateSection("Teleport")
 MoveTab:CreateButton({
 	Name = "Teleport to nearest matching item",
 	Callback = function()
-		local list = scanItems()
-		if #list == 0 then return notify("Teleport", "Nothing matched nearby.", 3) end
-		local hrp = getHRP(); if not hrp then return end
-		table.sort(list, function(a, b)
-			return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+		safe("teleport nearest", function()
+			local list = scanItems()
+			if #list == 0 then return notify("Teleport", "Nothing matched nearby.", 3) end
+			local hrp = getHRP(); if not hrp then return end
+			table.sort(list, function(a, b)
+				return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+			end)
+			teleportTo(list[1].pos)
 		end)
-		teleportTo(list[1].pos)
 	end,
 })
 
 MoveTab:CreateButton({
 	Name = "Teleport up 500 studs",
 	Callback = function()
-		local hrp = getHRP()
-		if hrp then teleportTo(hrp.Position + Vector3.new(0, 500, 0)) end
+		safe("teleport up", function()
+			local hrp = getHRP()
+			if hrp then teleportTo(hrp.Position + Vector3.new(0, 500, 0)) end
+		end)
 	end,
 })
 
@@ -716,7 +922,7 @@ local auraToggle = CombatTab:CreateToggle({
 	Name = "Kill Aura",
 	CurrentValue = false,
 	Flag = "aura",
-	Callback = function(v) auraOn = v; setKillAura(v) end,
+	Callback = function(v) auraOn = v; safe("aura", setKillAura, v) end,
 })
 
 CombatTab:CreateKeybind({
@@ -724,7 +930,7 @@ CombatTab:CreateKeybind({
 	CurrentKeybind = "K",
 	HoldToInteract = false,
 	Flag = "auraKey",
-	Callback = function() syncAura(not auraOn) end,
+	Callback = function() safe("aura key", syncAura, not auraOn) end,
 })
 
 CombatTab:CreateSlider({
@@ -784,7 +990,7 @@ local bringToggle = ItemTab:CreateToggle({
 	Name = "Bring matching items",
 	CurrentValue = false,
 	Flag = "bring",
-	Callback = function(v) bringOn = v; setBringer(v) end,
+	Callback = function(v) bringOn = v; safe("bringer", setBringer, v) end,
 })
 
 ItemTab:CreateKeybind({
@@ -792,7 +998,7 @@ ItemTab:CreateKeybind({
 	CurrentKeybind = "B",
 	HoldToInteract = false,
 	Flag = "bringKey",
-	Callback = function() syncBring(not bringOn) end,
+	Callback = function() safe("bringer key", syncBring, not bringOn) end,
 })
 
 ItemTab:CreateSlider({
@@ -847,7 +1053,9 @@ ItemTab:CreateInput({
 ItemTab:CreateButton({
 	Name = "Scan now (report count)",
 	Callback = function()
-		notify("Scan", #scanItems() .. " matching item(s) in range.", 4)
+		safe("scan", function()
+			notify("Scan", #scanItems() .. " matching item(s) in range.", 4)
+		end)
 	end,
 })
 
@@ -855,27 +1063,28 @@ ItemTab:CreateSection("Containers")
 ItemTab:CreateButton({
 	Name = "Fill nearest container to max",
 	Callback = function()
-		local hrp = getHRP(); if not hrp then return end
-		local best, bestDist
-		bestDist = math.huge
-		for _, d in ipairs(workspace:GetDescendants()) do
-			if (d:IsA("Model") or d:IsA("Tool") or d:IsA("BasePart")) and not ancestorMatches(d) then
-				local pos = d:IsA("BasePart") and d.Position or (d.PrimaryPart and d.PrimaryPart.Position)
-				if pos then
-					local dist = (pos - hrp.Position).Magnitude
-					if dist < 250 and dist < bestDist then
-						local slots = collectSlots(d)
-						if #slots > 0 then best, bestDist = d, dist end
+		safe("fill nearest", function()
+			local hrp = getHRP(); if not hrp then return end
+			local best, bestDist = nil, math.huge
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if (d:IsA("Model") or d:IsA("Tool") or d:IsA("BasePart")) and not ancestorMatches(d) then
+					local pos = d:IsA("BasePart") and d.Position or (d.PrimaryPart and d.PrimaryPart.Position)
+					if pos then
+						local dist = (pos - hrp.Position).Magnitude
+						if dist < 250 and dist < bestDist then
+							local slots = collectSlots(d)
+							if #slots > 0 then best, bestDist = d, dist end
+						end
 					end
 				end
 			end
-		end
-		if not best then return notify("Fill", "No container with a readable amount nearby.", 4) end
-		if fillItem(best, best.Name) then
-			notify("Fill", "Filled " .. best.Name .. " to capacity.", 4)
-		else
-			notify("Fill", "Could not read a capacity on " .. best.Name .. ".", 4)
-		end
+			if not best then return notify("Fill", "No container with a readable amount nearby.", 4) end
+			if fillItem(best, best.Name) then
+				notify("Fill", "Filled " .. best.Name .. " to capacity.", 4)
+			else
+				notify("Fill", "Could not read a capacity on " .. best.Name .. ".", 4)
+			end
+		end)
 	end,
 })
 
@@ -961,12 +1170,15 @@ SpawnTab:CreateButton({
 	Name = "Spawn",
 	Callback = function()
 		if spawnName == "" then return notify("Spawner", "Pick or type an item name first.", 4) end
-		local made, err = spawnItem(spawnName, CFG.Spawner.Count)
-		if made > 0 then
-			notify("Spawner", "Spawned " .. made .. "x " .. spawnName, 4)
-		else
-			notify("Spawner", tostring(err), 4)
-		end
+		safe("spawn", function()
+			local made, err = spawnItem(spawnName, CFG.Spawner.Count)
+			if made > 0 then
+				notify("Spawner", "Spawned " .. made .. "x " .. spawnName, 4)
+			else
+				log("ERR", "spawn failed: " .. tostring(err))
+				notify("Spawner", tostring(err), 4)
+			end
+		end)
 	end,
 })
 
@@ -987,13 +1199,13 @@ SettingsTab:CreateParagraph({
 })
 
 SettingsTab:CreateParagraph({
-	Title = "Spawner",
-	Content = "Server spawn asks the game to create the item, so it can be dragged and picked up. If no spawn remote answers, it clones locally and anchors the clone so it doesn't fall through the map.",
+	Title = "Console",
+	Content = "Captures script errors, warnings and failed calls with a traceback. Copy the log before unloading if you want to report something.",
 })
 
 SettingsTab:CreateButton({
 	Name = "Unload script",
-	Callback = function() unload() end,
+	Callback = function() safe("unload", function() unload() end) end,
 })
 
 -------------------------------------------------------------------------
@@ -1012,6 +1224,7 @@ unload = function()
 	_G.__DUSTY_SUITE = nil
 end
 
-_G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo, fill = fillItem }
+_G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo, fill = fillItem, log = log }
 
+log("INFO", "suite loaded")
 notify("Dusty Suite", "Loaded. RightShift hides UI · F fly · K aura · B bringer", 7)
