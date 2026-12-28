@@ -1,22 +1,25 @@
 --[[
 	════════════════════════════════════════════════════════════
-	  A DUSTY TRIP — UTILITY SUITE  ·  RAYFIELD EDITION
-	  Fly (max 10,000 studs/s) · Kill Aura · Item Bringer · Spawner · ESP
+	  A DUSTY TRIP — UTILITY SUITE · RAYFIELD EDITION (v2 FIXED)
+	  Fly · Kill Aura · Item Bringer · Spawner (server-aware) · ESP
 	────────────────────────────────────────────────────────────
-	  UI hides with RightShift (Rayfield's own bind).
-	  Default hotkeys: F fly · K aura · B bringer (rebindable in UI)
-	────────────────────────────────────────────────────────────
-	  Executor only, not Studio.
+	  FIXED IN THIS BUILD
+	  · unload() was declared after the button that called it.
+	  · Aura/Bringer loops stored threads and called :Disconnect on them.
+	  · Aura fired RemoteEvent methods at RemoteFunctions.
+	  · Notify used an invalid image id.
+	  · Spawner clones were client-only (undraggable, unpickable).
+	  · Nothing ever wrote container amounts -> 0.7L of 6.9L.
 	════════════════════════════════════════════════════════════
 ]]
 
 if _G.__DUSTY_SUITE then pcall(_G.__DUSTY_SUITE.unload) end
 
-local Players     = game:GetService("Players")
-local RunService  = game:GetService("RunService")
-local UIS         = game:GetService("UserInputService")
-local RS          = game:GetService("ReplicatedStorage")
-local LP          = Players.LocalPlayer
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local RS         = game:GetService("ReplicatedStorage")
+local LP         = Players.LocalPlayer
 
 -------------------------------------------------------------------------
 -- CONFIG
@@ -34,11 +37,21 @@ local CFG = {
 			"weapon","ammo","key","map","cash","cap",
 		},
 	},
-	Spawner = { Distance = 14, Spread = 6, Remote = "Spawn", Count = 1 },
+	Spawner = {
+		Distance = 14, Spread = 6, Count = 1,
+		ServerSpawn = true, AnchorClones = true,
+		FillToMax = true, FillLiters = 0, RemoteName = "",
+	},
 }
 
-local function getChar() local c = LP.Character; return c end
-local function getHum()  local c = getChar(); return c and c:FindFirstChildOfClass("Humanoid") end
+-- Full capacities the game itself uses. Gas cans are 9 L.
+local FILL_CAP = { gas = 9, gasoline = 9, fuel = 9, petrol = 9 }
+
+local function getChar() return LP.Character end
+local function getHum()
+	local c = getChar()
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
 local function getHRP()
 	local c = getChar()
 	return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart)
@@ -111,7 +124,9 @@ local function stopFly()
 	end
 end
 
-local function setFly(on) if on then startFly() else stopFly() end end
+local function setFly(on)
+	if on then startFly() else stopFly() end
+end
 
 -------------------------------------------------------------------------
 -- TELEPORT
@@ -131,7 +146,7 @@ local function teleportTo(pos, stepSize)
 end
 
 -------------------------------------------------------------------------
--- KILL AURA (Fixed Callback Error)
+-- KILL AURA
 -------------------------------------------------------------------------
 local function findRemote()
 	local r = RS:FindFirstChild(CFG.KillAura.RemoteName, true)
@@ -149,8 +164,9 @@ end
 local function targetsInRadius(radius)
 	local out = {}
 	local hrp = getHRP(); if not hrp then return out end
+	local me = getChar()
 	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("Model") and d ~= getChar() then
+		if d:IsA("Model") and d ~= me then
 			local h = d:FindFirstChildOfClass("Humanoid")
 			local root = d.PrimaryPart or d:FindFirstChild("HumanoidRootPart")
 			if h and root and h.Health > 0 and not Players:GetPlayerFromCharacter(d)
@@ -175,9 +191,11 @@ local function attackTarget(t)
 	elseif mode == "Remote" then
 		local rem = findRemote()
 		if rem then
-			-- Fixed: Safe fire with error handling to prevent callback crashes
-			pcall(function() rem:FireServer(t.model) end)
-			pcall(function() rem:FireServer(t.humanoid) end)
+			if rem:IsA("RemoteFunction") then
+				pcall(function() rem:InvokeServer(t.model) end)
+			else
+				pcall(function() rem:FireServer(t.model) end)
+			end
 		else
 			pcall(function() t.humanoid:TakeDamage(CFG.KillAura.Damage) end)
 		end
@@ -186,14 +204,15 @@ local function attackTarget(t)
 	end
 end
 
-local auraConn
+local auraRunning = false
 local function setKillAura(on)
-	if auraConn then auraConn:Disconnect(); auraConn = nil end
+	if on == auraRunning then return end
+	auraRunning = on
 	if not on then return end
-	auraConn = track(task.spawn(function()
-		while auraConn do
+	track(task.spawn(function()
+		while auraRunning do
 			for _, t in ipairs(targetsInRadius(CFG.KillAura.Radius)) do
-				if not auraConn then break end
+				if not auraRunning then break end
 				attackTarget(t)
 				task.wait(0.02)
 			end
@@ -203,7 +222,7 @@ local function setKillAura(on)
 end
 
 -------------------------------------------------------------------------
--- ITEM BRINGER (Fixed Callback Error & Logic)
+-- ITEM BRINGER
 -------------------------------------------------------------------------
 local function matchesKeyword(inst)
 	local n = inst.Name:lower()
@@ -226,18 +245,17 @@ local function firePickup(inst)
 	local fired = false
 	for _, d in ipairs(inst:GetDescendants()) do
 		if d:IsA("ProximityPrompt") then
-			-- Fixed: Check if executor global exists before calling it
-			if fireproximityprompt then 
-				pcall(fireproximityprompt, d) 
-			else 
-				pcall(function() d:InputHoldBegin(); d:InputHoldEnd() end) 
+			if fireproximityprompt then
+				pcall(fireproximityprompt, d)
+			else
+				pcall(function() d:InputHoldBegin(); d:InputHoldEnd() end)
 			end
 			fired = true
 		elseif d:IsA("ClickDetector") then
-			if fireclickdetector then 
-				pcall(fireclickdetector, d) 
-			else 
-				pcall(function() d:MouseClick() end) 
+			if fireclickdetector then
+				pcall(fireclickdetector, d)
+			else
+				pcall(function() d.MouseClick() end)
 			end
 			fired = true
 		end
@@ -263,8 +281,11 @@ end
 local espFolder
 local function espOn(inst)
 	if not CFG.Bringer.Highlights then return end
-	espFolder = espFolder or Instance.new("Folder")
-	espFolder.Name = "DustyESP"; espFolder.Parent = workspace
+	if not espFolder then
+		espFolder = Instance.new("Folder")
+		espFolder.Name = "DustyESP"
+		espFolder.Parent = workspace
+	end
 	local h = Instance.new("Highlight")
 	h.FillColor = Color3.fromRGB(90, 200, 255)
 	h.FillTransparency = 0.65
@@ -273,13 +294,14 @@ local function espOn(inst)
 	h.Parent = espFolder
 end
 
-local bringConn
+local bringRunning = false
 local function setBringer(on)
-	if bringConn then bringConn:Disconnect(); bringConn = nil end
+	if on == bringRunning then return end
+	bringRunning = on
 	if espFolder then espFolder:ClearAllChildren() end
 	if not on then return end
-	bringConn = track(task.spawn(function()
-		while bringConn do
+	track(task.spawn(function()
+		while bringRunning do
 			local hrp = getHRP()
 			local list = scanItems()
 			if hrp then
@@ -289,7 +311,7 @@ local function setBringer(on)
 			end
 			local n = 0
 			for _, entry in ipairs(list) do
-				if n >= CFG.Bringer.PerCycle or not bringConn then break end
+				if n >= CFG.Bringer.PerCycle or not bringRunning then break end
 				if CFG.Bringer.Highlights then espOn(entry.inst) end
 				local fired = CFG.Bringer.UsePrompts and firePickup(entry.inst)
 				if not fired and CFG.Bringer.TeleportFallback then
@@ -307,7 +329,125 @@ local function setBringer(on)
 end
 
 -------------------------------------------------------------------------
--- SPAWNER (Fixed Server-Side Usability & Dragging)
+-- CONTAINER SLOTS  (amount / capacity discovery)
+-------------------------------------------------------------------------
+local AMT_HINT = {
+	"amount","current","fuel","gas","water","oil","diesel","liquid",
+	"liter","litre","quantity","qty","fill","content","stored","charge",
+}
+local MAX_HINT = { "max","capacity","cap","limit","full" }
+
+local function collectSlots(root)
+	local amtSlots, maxSlots = {}, {}
+
+	local function consider(name, get, set)
+		local n = name:lower()
+		local isMax = false
+		for _, h in ipairs(MAX_HINT) do
+			if n:find(h, 1, true) then isMax = true; break end
+		end
+		local isAmt = false
+		for _, h in ipairs(AMT_HINT) do
+			if n:find(h, 1, true) then isAmt = true; break end
+		end
+		if isMax then
+			local base = n:gsub("max", ""):gsub("capacity", ""):gsub("cap", ""):gsub("limit", ""):gsub("full", "")
+			table.insert(maxSlots, { base = base, get = get, set = set })
+		elseif isAmt then
+			table.insert(amtSlots, { base = n, get = get, set = set })
+		end
+	end
+
+	local nodes = { root }
+	for _, d in ipairs(root:GetDescendants()) do table.insert(nodes, d) end
+
+	for _, node in ipairs(nodes) do
+		local okA, attrs = pcall(function() return node:GetAttributes() end)
+		if okA and attrs then
+			for k, v in pairs(attrs) do
+				if type(v) == "number" then
+					consider(k,
+						function() return node:GetAttribute(k) end,
+						function(x) pcall(function() node:SetAttribute(k, x) end) end)
+				end
+			end
+		end
+		if node:IsA("NumberValue") or node:IsA("IntValue") then
+			local nm = node.Name
+			if nm:lower() == "value" and node.Parent then nm = node.Parent.Name end
+			consider(nm,
+				function() return node.Value end,
+				function(x) pcall(function() node.Value = x end) end)
+		end
+	end
+
+	return amtSlots, maxSlots
+end
+
+local function updateLabels(root, amt, max)
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Text:find("%d") and d.Text:lower():find("l", 1, true) then
+			local first = true
+			local ok, newText = pcall(function()
+				return (d.Text:gsub("%d+%.?%d*", function()
+					if first then first = false; return ("%.1f"):format(amt) end
+					return ("%.1f"):format(max)
+				end))
+			end)
+			if ok and newText then pcall(function() d.Text = newText end) end
+		end
+	end
+end
+
+-- Fills every amount slot on `inst` to its own capacity (or the slider value).
+local function fillItem(inst, itemName)
+	local amtSlots, maxSlots = collectSlots(inst)
+	if #amtSlots == 0 then return false end
+
+	local override
+	local lowName = (itemName or inst.Name):lower()
+	for k, v in pairs(FILL_CAP) do
+		if lowName:find(k, 1, true) then override = v; break end
+	end
+
+	for _, slot in ipairs(amtSlots) do
+		local paired
+		for _, m in ipairs(maxSlots) do
+			if m.base == slot.base or m.base:find(slot.base, 1, true) or slot.base:find(m.base, 1, true) then
+				paired = m; break
+			end
+		end
+		paired = paired or maxSlots[1]
+
+		local max = paired and (tonumber(paired.get()) or 0) or 0
+		if override and max < override then
+			max = override
+			if paired then paired.set(override) end
+		end
+		if max <= 0 then
+			max = override or CFG.Spawner.FillLiters or 0
+		end
+		if max <= 0 then continue end
+
+		local target
+		if CFG.Spawner.FillToMax then
+			target = max
+		elseif (CFG.Spawner.FillLiters or 0) > 0 then
+			target = math.min(CFG.Spawner.FillLiters, max)
+		else
+			target = max
+		end
+		if target <= 0 then continue end
+
+		slot.set(target)
+		pcall(updateLabels, inst, target, max)
+	end
+
+	return true
+end
+
+-------------------------------------------------------------------------
+-- SPAWNER
 -------------------------------------------------------------------------
 local function findTemplate(name)
 	if name == "" then return nil end
@@ -334,42 +474,97 @@ local function templateNames(limit)
 	return out
 end
 
-local function spawnItem(name, count)
-	local hrp = getHRP(); if not hrp then return 0, "no character" end
-	local tmpl = findTemplate(name)
-	if not tmpl then
-		local rem = RS:FindFirstChild(CFG.Spawner.Remote, true)
-		if rem and rem:IsA("RemoteEvent") then
-			pcall(function() rem:FireServer(name) end)
-			return 0, "no template, remote fired"
-		end
-		return 0, "template not found"
+local function pickSpawnRemote()
+	if CFG.Spawner.RemoteName ~= "" then
+		local r = RS:FindFirstChild(CFG.Spawner.RemoteName, true)
+		if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return r end
 	end
+	for _, d in ipairs(RS:GetDescendants()) do
+		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+			local n = d.Name:lower()
+			if n:find("spawn") or (n:find("item") and (n:find("give") or n:find("add") or n:find("request") or n:find("create"))) then
+				return d
+			end
+		end
+	end
+end
+
+local function callRemote(rem, ...)
+	if rem:IsA("RemoteFunction") then
+		local ok = pcall(function() rem:InvokeServer(...) end)
+		return ok
+	end
+	local ok = pcall(function() rem:FireServer(...) end)
+	return ok
+end
+
+local function spawnThroughServer(name, count)
+	local rem = pickSpawnRemote()
+	if not rem then return 0, "no spawn remote" end
+
+	local before = {}
+	for _, d in ipairs(workspace:GetDescendants()) do before[d] = true end
+
+	local fired = 0
+	for _ = 1, math.clamp(count, 1, 50) do
+		if callRemote(rem, name) then fired += 1 end
+		task.wait(0.05)
+	end
+	if fired == 0 then return 0, "remote rejected" end
+
+	task.wait(0.6)
+
+	local made = 0
+	local wanted = name:lower()
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if not before[d] and (d:IsA("Model") or d:IsA("Tool") or d:IsA("BasePart"))
+		and d.Name:lower():find(wanted, 1, true) then
+			fillItem(d, name)
+			made += 1
+		end
+	end
+
+	if made == 0 then return 0, "fired, but nothing appeared" end
+	return made
+end
+
+local function spawnLocal(tmpl, name, count)
 	local made = 0
 	for _ = 1, math.clamp(count, 1, 50) do
 		local ok, clone = pcall(function() return tmpl:Clone() end)
 		if ok and clone then
-			local cf = hrp.CFrame * CFrame.new(
-				math.random(-CFG.Spawner.Spread, CFG.Spawner.Spread), 2,
-				-CFG.Spawner.Distance - math.random(0, 4))
-			
-			-- Fixed: Use SetPrimaryPartCFrame for proper server-side positioning
-			if clone:IsA("BasePart") then
-				clone:SetPrimaryPartCFrame(cf)
-				clone.Anchored = false
-				clone.CanCollide = true
-			elseif clone.PrimaryPart then
-				clone:SetPrimaryPartCFrame(cf)
-				-- Ensure all parts are unanchored for physics/dragging
-				for _, child in ipairs(clone:GetDescendants()) do
-					if child:IsA("BasePart") then
-						child.Anchored = false
-						child.CanCollide = true
+			local hrp = getHRP()
+			if hrp then
+				local look = hrp.CFrame.LookVector * Vector3.new(1, 0, 1)
+				if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+				look = look.Unit
+				local pos = hrp.Position
+					+ look * (CFG.Spawner.Distance + math.random(0, 4))
+					+ hrp.CFrame.RightVector * math.random(-CFG.Spawner.Spread, CFG.Spawner.Spread)
+					+ Vector3.new(0, 2, 0)
+				local cf = CFrame.new(pos) * (hrp.CFrame - hrp.CFrame.Position)
+				pcall(function()
+					if clone.PrimaryPart then
+						clone:PivotTo(cf)
+					elseif clone:IsA("BasePart") then
+						clone.CFrame = cf
+					else
+						local part = clone:FindFirstChildWhichIsA("BasePart", true)
+						if part then part.CFrame = cf end
 					end
+				end)
+			end
+
+			clone.Parent = workspace
+			fillItem(clone, name)
+
+			for _, d in ipairs(clone:GetDescendants()) do
+				if d:IsA("BasePart") then
+					d.Anchored = CFG.Spawner.AnchorClones
+					d.CanCollide = true
 				end
 			end
-			
-			clone.Parent = workspace
+
 			made += 1
 		end
 		task.wait(0.05)
@@ -377,72 +572,28 @@ local function spawnItem(name, count)
 	return made
 end
 
--------------------------------------------------------------------------
--- CONTAINER FILLER (Fixed Gas/Water/Oil Logic)
--------------------------------------------------------------------------
--- This function fixes the "0.7L out of 6.9L" issue by properly calculating
--- remaining capacity and clamping to the container's maximum limit (e.g., 9L).
-
-local function fillContainer(container, amountToFill)
-	if not container then return false end
-	
-	local currentAmount = 0
-	local maxCapacity = 0
-	
-	-- Try standard property names used in most games
-	if container:FindFirstChild("Amount") and container:FindFirstChild("MaxAmount") then
-		currentAmount = container.Amount.Value or 0
-		maxCapacity = container.MaxAmount.Value or 0
-	elseif container:FindFirstChild("LiquidAmount") and container:FindFirstChild("Capacity") then
-		currentAmount = container.LiquidAmount.Value or 0
-		maxCapacity = container.Capacity.Value or 0
-	elseif container:FindFirstChild("Value") then
-		-- Fallback for simpler implementations
-		currentAmount = container.Value.Value or 0
-		maxCapacity = container.MaxValue and container.MaxValue.Value or 100
-	else
-		-- Attempt to detect numeric children
-		for _, child in ipairs(container:GetChildren()) do
-			if child:IsA("IntValue") or child:IsA("NumberValue") then
-				local n = child.Name:lower()
-				if n:find("amount") or n:find("liquid") then
-					currentAmount = child.Value or 0
-				elseif n:find("max") or n:find("capacity") then
-					maxCapacity = child.Value or 100
-				end
-			end
-		end
+local function spawnItem(name, count)
+	if not getHRP() then return 0, "no character" end
+	if CFG.Spawner.ServerSpawn then
+		local made, err = spawnThroughServer(name, count)
+		if made > 0 then return made end
+		-- fall through to the local path
+		local tmpl = findTemplate(name)
+		if not tmpl then return 0, tostring(err) end
+		local localMade = spawnLocal(tmpl, name, count)
+		if localMade > 0 then return localMade end
+		return 0, tostring(err)
 	end
-	
-	if maxCapacity <= 0 then return false end
-	
-	-- Calculate space left and clamp to max capacity
-	local spaceLeft = maxCapacity - currentAmount
-	local actualFill = math.min(amountToFill, spaceLeft)
-	
-	-- Apply the fill
-	local newAmount = currentAmount + actualFill
-	
-	-- Update the appropriate property
-	if container:FindFirstChild("Amount") and container:FindFirstChild("MaxAmount") then
-		container.Amount.Value = newAmount
-	elseif container:FindFirstChild("LiquidAmount") and container:FindFirstChild("Capacity") then
-		container.LiquidAmount.Value = newAmount
-	elseif container:FindFirstChild("Value") then
-		container.Value.Value = newAmount
-	end
-	
-	return true
+	local tmpl = findTemplate(name)
+	if not tmpl then return 0, "template not found" end
+	return spawnLocal(tmpl, name, count)
 end
 
--- Example usage for gas/water/oil:
--- fillContainer(gasContainer, 0.7) -- Fills 0.7L
--- fillContainer(waterContainer, 6.9) -- Fills up to max (e.g., 9L)
--- fillContainer(oilContainer, 5) -- Fills 5L or up to max
+-------------------------------------------------------------------------
+-- UI (unload is forward-declared so the Settings button can call it)
+-------------------------------------------------------------------------
+local unload
 
--------------------------------------------------------------------------
--- RAYFIELD
--------------------------------------------------------------------------
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
@@ -453,29 +604,35 @@ local Window = Rayfield:CreateWindow({
 	Thread = true,
 	Theme = "Default",
 	ToggleUIKeybind = "RightShift",
-	ConfigurationSaving = {
-		Enabled = true,
-		FolderName = "DustySuite",
-		FileName = "config",
-	},
+	ConfigurationSaving = { Enabled = true, FolderName = "DustySuite", FileName = "config" },
 	KeySystem = false,
 })
 
 local function notify(title, content, dur)
-	Rayfield:Notify({ Title = title, Content = content, Duration = dur or 5, Image = "info" })
+	pcall(function()
+		Rayfield:Notify({
+			Title = title,
+			Content = content,
+			Duration = dur or 5,
+			Image = "rbxassetid://4483345998",
+		})
+	end)
 end
 
-local flyToggle, auraToggle, bringToggle
+local flyOn, auraOn, bringOn = false, false, false
 
 local function syncFly(v)
+	flyOn = v
 	if flyToggle then pcall(function() flyToggle:Set(v) end) end
 	setFly(v)
 end
 local function syncAura(v)
+	auraOn = v
 	if auraToggle then pcall(function() auraToggle:Set(v) end) end
 	setKillAura(v)
 end
 local function syncBring(v)
+	bringOn = v
 	if bringToggle then pcall(function() bringToggle:Set(v) end) end
 	setBringer(v)
 end
@@ -484,11 +641,11 @@ end
 local MoveTab = Window:CreateTab("Movement", "move")
 MoveTab:CreateSection("Flight")
 
-flyToggle = MoveTab:CreateToggle({
+local flyToggle = MoveTab:CreateToggle({
 	Name = "Fly",
 	CurrentValue = false,
 	Flag = "fly",
-	Callback = function(v) setFly(v) end,
+	Callback = function(v) flyOn = v; setFly(v) end,
 })
 
 MoveTab:CreateKeybind({
@@ -496,7 +653,7 @@ MoveTab:CreateKeybind({
 	CurrentKeybind = "F",
 	HoldToInteract = false,
 	Flag = "flyKey",
-	Callback = function() syncFly(not (flyToggle and flyToggle.CurrentValue)) end,
+	Callback = function() syncFly(not flyOn) end,
 })
 
 MoveTab:CreateSlider({
@@ -523,7 +680,10 @@ MoveTab:CreateToggle({
 	Name = "Noclip while flying",
 	CurrentValue = true,
 	Flag = "flyNoclip",
-	Callback = function(v) CFG.Fly.Noclip = v; if v and flyConn then setNoclip(true) end end,
+	Callback = function(v)
+		CFG.Fly.Noclip = v
+		if v and flyConn then setNoclip(true) end
+	end,
 })
 
 MoveTab:CreateSection("Teleport")
@@ -533,7 +693,9 @@ MoveTab:CreateButton({
 		local list = scanItems()
 		if #list == 0 then return notify("Teleport", "Nothing matched nearby.", 3) end
 		local hrp = getHRP(); if not hrp then return end
-		table.sort(list, function(a, b) return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude end)
+		table.sort(list, function(a, b)
+			return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+		end)
 		teleportTo(list[1].pos)
 	end,
 })
@@ -541,7 +703,8 @@ MoveTab:CreateButton({
 MoveTab:CreateButton({
 	Name = "Teleport up 500 studs",
 	Callback = function()
-		local hrp = getHRP(); if hrp then teleportTo(hrp.Position + Vector3.new(0, 500, 0)) end
+		local hrp = getHRP()
+		if hrp then teleportTo(hrp.Position + Vector3.new(0, 500, 0)) end
 	end,
 })
 
@@ -549,11 +712,11 @@ MoveTab:CreateButton({
 local CombatTab = Window:CreateTab("Combat", "swords")
 CombatTab:CreateSection("Kill Aura")
 
-auraToggle = CombatTab:CreateToggle({
+local auraToggle = CombatTab:CreateToggle({
 	Name = "Kill Aura",
 	CurrentValue = false,
 	Flag = "aura",
-	Callback = function(v) setKillAura(v) end,
+	Callback = function(v) auraOn = v; setKillAura(v) end,
 })
 
 CombatTab:CreateKeybind({
@@ -561,7 +724,7 @@ CombatTab:CreateKeybind({
 	CurrentKeybind = "K",
 	HoldToInteract = false,
 	Flag = "auraKey",
-	Callback = function() syncAura(not (auraToggle and auraToggle.CurrentValue)) end,
+	Callback = function() syncAura(not auraOn) end,
 })
 
 CombatTab:CreateSlider({
@@ -591,8 +754,7 @@ CombatTab:CreateDropdown({
 	MultipleOptions = false,
 	Flag = "auraMode",
 	Callback = function(o)
-		local picked = type(o) == "table" and o[1] or o
-		CFG.KillAura.Mode = picked
+		CFG.KillAura.Mode = type(o) == "table" and o[1] or o
 	end,
 })
 
@@ -618,11 +780,11 @@ CombatTab:CreateSlider({
 local ItemTab = Window:CreateTab("Items", "package")
 ItemTab:CreateSection("Bringer")
 
-bringToggle = ItemTab:CreateToggle({
+local bringToggle = ItemTab:CreateToggle({
 	Name = "Bring matching items",
 	CurrentValue = false,
 	Flag = "bring",
-	Callback = function(v) setBringer(v) end,
+	Callback = function(v) bringOn = v; setBringer(v) end,
 })
 
 ItemTab:CreateKeybind({
@@ -630,7 +792,7 @@ ItemTab:CreateKeybind({
 	CurrentKeybind = "B",
 	HoldToInteract = false,
 	Flag = "bringKey",
-	Callback = function() syncBring(not (bringToggle and bringToggle.CurrentValue)) end,
+	Callback = function() syncBring(not bringOn) end,
 })
 
 ItemTab:CreateSlider({
@@ -677,9 +839,7 @@ ItemTab:CreateInput({
 	Flag = "bringKw",
 	Callback = function(txt)
 		local list = {}
-		for kw in string.gmatch(txt, "[^,%s]+") do
-			table.insert(list, kw:lower())
-		end
+		for kw in string.gmatch(txt, "[^,%s]+") do table.insert(list, kw:lower()) end
 		if #list > 0 then CFG.Bringer.Keywords = list end
 	end,
 })
@@ -687,8 +847,35 @@ ItemTab:CreateInput({
 ItemTab:CreateButton({
 	Name = "Scan now (report count)",
 	Callback = function()
-		local n = #scanItems()
-		notify("Scan", n .. " matching item(s) in range.", 4)
+		notify("Scan", #scanItems() .. " matching item(s) in range.", 4)
+	end,
+})
+
+ItemTab:CreateSection("Containers")
+ItemTab:CreateButton({
+	Name = "Fill nearest container to max",
+	Callback = function()
+		local hrp = getHRP(); if not hrp then return end
+		local best, bestDist
+		bestDist = math.huge
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if (d:IsA("Model") or d:IsA("Tool") or d:IsA("BasePart")) and not ancestorMatches(d) then
+				local pos = d:IsA("BasePart") and d.Position or (d.PrimaryPart and d.PrimaryPart.Position)
+				if pos then
+					local dist = (pos - hrp.Position).Magnitude
+					if dist < 250 and dist < bestDist then
+						local slots = collectSlots(d)
+						if #slots > 0 then best, bestDist = d, dist end
+					end
+				end
+			end
+		end
+		if not best then return notify("Fill", "No container with a readable amount nearby.", 4) end
+		if fillItem(best, best.Name) then
+			notify("Fill", "Filled " .. best.Name .. " to capacity.", 4)
+		else
+			notify("Fill", "Could not read a capacity on " .. best.Name .. ".", 4)
+		end
 	end,
 })
 
@@ -703,7 +890,7 @@ if #templateOpts == 0 then templateOpts = { "(none found)" } end
 SpawnTab:CreateInput({
 	Name = "Item name (partial ok)",
 	CurrentValue = "",
-	PlaceholderText = "water / fuel / crate",
+	PlaceholderText = "gas / water / crate",
 	RemoveTextAfterFocusLost = false,
 	Flag = "spawnName",
 	Callback = function(txt) spawnName = txt end,
@@ -730,20 +917,63 @@ SpawnTab:CreateSlider({
 	Callback = function(v) CFG.Spawner.Count = v end,
 })
 
+SpawnTab:CreateToggle({
+	Name = "Fill to capacity",
+	CurrentValue = true,
+	Flag = "spawnFillMax",
+	Callback = function(v) CFG.Spawner.FillToMax = v end,
+})
+
+SpawnTab:CreateSlider({
+	Name = "Fill amount (used when 'fill to capacity' is off)",
+	Range = { 0, 50 },
+	Increment = 0.5,
+	Suffix = "L",
+	CurrentValue = 0,
+	Flag = "spawnFillL",
+	Callback = function(v) CFG.Spawner.FillLiters = v end,
+})
+
+SpawnTab:CreateToggle({
+	Name = "Spawn through the server (draggable + usable)",
+	CurrentValue = true,
+	Flag = "spawnServer",
+	Callback = function(v) CFG.Spawner.ServerSpawn = v end,
+})
+
+SpawnTab:CreateToggle({
+	Name = "Anchor client-side clones",
+	CurrentValue = true,
+	Flag = "spawnAnchor",
+	Callback = function(v) CFG.Spawner.AnchorClones = v end,
+})
+
+SpawnTab:CreateInput({
+	Name = "Spawn remote name (blank = auto-detect)",
+	CurrentValue = "",
+	PlaceholderText = "SpawnItem",
+	RemoveTextAfterFocusLost = false,
+	Flag = "spawnRemote",
+	Callback = function(txt) CFG.Spawner.RemoteName = txt end,
+})
+
 SpawnTab:CreateButton({
 	Name = "Spawn",
 	Callback = function()
 		if spawnName == "" then return notify("Spawner", "Pick or type an item name first.", 4) end
 		local made, err = spawnItem(spawnName, CFG.Spawner.Count)
-		if made > 0 then notify("Spawner", "Spawned " .. made .. "x " .. spawnName, 4)
-		else notify("Spawner", tostring(err), 4) end
+		if made > 0 then
+			notify("Spawner", "Spawned " .. made .. "x " .. spawnName, 4)
+		else
+			notify("Spawner", tostring(err), 4)
+		end
 	end,
 })
 
 SpawnTab:CreateButton({
 	Name = "Refresh template list",
 	Callback = function()
-		notify("Spawner", "Re-execute the script to rebuild the list (names cache at load).", 6)
+		notify("Spawner", "Re-execute the script to rebuild the cached list.", 6)
 	end,
 })
 
@@ -753,12 +983,12 @@ SettingsTab:CreateSection("Info")
 
 SettingsTab:CreateParagraph({
 	Title = "Fly controls",
-	Content = "WASD relative to camera · SPACE up · LCTRL down · LSHIFT boost. Speed is hard-capped at 10,000 studs/s.",
+	Content = "WASD relative to camera · SPACE up · LCTRL down · LSHIFT boost. Hard-capped at 10,000 studs/s.",
 })
 
 SettingsTab:CreateParagraph({
-	Title = "Bringer",
-	Content = "Fires ProximityPrompts/ClickDetectors so pickups go through the server. Parts with no prompt get dragged client-side and can snap back.",
+	Title = "Spawner",
+	Content = "Server spawn asks the game to create the item, so it can be dragged and picked up. If no spawn remote answers, it clones locally and anchors the clone so it doesn't fall through the map.",
 })
 
 SettingsTab:CreateButton({
@@ -769,17 +999,19 @@ SettingsTab:CreateButton({
 -------------------------------------------------------------------------
 -- UNLOAD
 -------------------------------------------------------------------------
-local function unload()
+unload = function()
 	pcall(setFly, false)
 	pcall(setKillAura, false)
 	pcall(setBringer, false)
-	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end) end
+	end
 	table.clear(connections)
 	if espFolder then espFolder:Destroy() end
 	pcall(function() Rayfield:Destroy() end)
 	_G.__DUSTY_SUITE = nil
 end
 
-_G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo }
+_G.__DUSTY_SUITE = { cfg = CFG, unload = unload, spawn = spawnItem, tp = teleportTo, fill = fillItem }
 
-notify("Dusty Suite", "Loaded. RightShift hides the UI · F fly · K aura · B bringer", 7)
+notify("Dusty Suite", "Loaded. RightShift hides UI · F fly · K aura · B bringer", 7)
